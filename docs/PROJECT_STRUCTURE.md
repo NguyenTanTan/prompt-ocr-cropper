@@ -7,7 +7,13 @@ crop-image/
 ├── README.md             # Main documentation
 ├── .gitignore            # Git ignore rules
 │
+├── input/                # Sample and test images
+│   ├── test.png          # Sample test image
+│   ├── test2.png         # Sample test image
+│   └── test3.png         # Sample test image
+│
 ├── examples/             # Example scripts and demos
+│   ├── README.md         # Examples documentation
 │   ├── doctr_example.py  # Simple doctr usage example
 │   ├── a.py              # Deepdoctection example
 │   ├── doclayout_yolo_demo.py  # YOLO layout detection demo
@@ -26,6 +32,13 @@ crop-image/
 ## Main Script
 
 - **doctr_crop.py**: The main document cropping tool with full CLI support. This is the primary script to use.
+
+## Input
+
+The `input/` directory contains sample and test images:
+- Sample document images for testing
+- Example images for demonstrations
+- Test images for development
 
 ## Examples
 

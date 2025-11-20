@@ -45,14 +45,19 @@ Thumbs.db
 .env
 .env.local
 
-# Output files
-output/
-*.png
-*.jpg
-*.jpeg
-*.pdf
+# Output files - allow directory structure, ignore generated files
+output/*
+!output/.gitkeep
 
-# Test images (keep examples but not test files)
+# Input directory - allow directory and sample images
+input/*
+!input/.gitkeep
+!input/*.png
+!input/*.jpg
+!input/*.jpeg
+!input/*.pdf
+
+# Test images in root (keep examples but not test files)
 test*.png
 test*.jpg
 *_example.png
@@ -61,4 +66,12 @@ test*.jpg
 # Keep only specific example images if needed
 !examples/*.png
 !examples/*.jpg
+
+# Ignore image files in root (but allow in input/ and examples/)
+*.png
+*.jpg
+*.jpeg
+*.pdf
+!input/*
+!examples/*
 

@@ -316,8 +316,10 @@ When using `--show` or `--show-ocr`:
 crop-image/
 ├── doctr_crop.py          # Main script
 ├── requirements.txt       # Dependencies
+├── input/                 # Sample/test images
 ├── examples/              # Example scripts
-└── docs/                  # Additional documentation
+├── docs/                  # Additional documentation
+└── output/                # Generated output (gitignored)
 ```
 
 See [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) for detailed structure information.
