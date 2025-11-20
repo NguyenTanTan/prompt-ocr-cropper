@@ -39,13 +39,26 @@ Thumbs.db
 
 # Jupyter Notebook
 .ipynb_checkpoints
+*.ipynb
 
 # Environment variables
 .env
 .env.local
 
-# Output files (optional - uncomment if you don't want to track output)
-# output/
-# *.png
-# *.jpg
+# Output files
+output/
+*.png
+*.jpg
+*.jpeg
+*.pdf
+
+# Test images (keep examples but not test files)
+test*.png
+test*.jpg
+*_example.png
+*_demo.png
+
+# Keep only specific example images if needed
+!examples/*.png
+!examples/*.jpg
 

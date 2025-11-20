@@ -283,8 +283,9 @@ def print_summary(detections: List[Dict[str, Any]]):
 def main():
     """Main function to run DocLayout-YOLO analysis."""
     # Configuration
-    image_path = "test.png"
-    output_dir = Path("output/doclayout_yolo")
+    # Update these paths as needed
+    image_path = "../test.png"  # Update to your image path
+    output_dir = Path("../output/doclayout_yolo")
     output_dir.mkdir(parents=True, exist_ok=True)
     
     # Determine device

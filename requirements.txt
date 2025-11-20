@@ -1,0 +1,8 @@
+# Core dependencies
+numpy>=1.21.0
+Pillow>=8.0.0
+matplotlib>=3.3.0
+
+# OCR library
+python-doctr[torch]>=0.7.0
+

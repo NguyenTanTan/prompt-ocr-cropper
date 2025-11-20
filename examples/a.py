@@ -9,7 +9,7 @@ analyzer = dd.get_dd_analyzer()
 
 # 2. analyze a document (PDF or image)
 # For single images, we need to read the file and pass bytes
-image_path = "test.png"
+image_path = "../test.png"  # Update this to your image path
 # Read image as bytes
 with open(image_path, "rb") as f:
     image_bytes = f.read()

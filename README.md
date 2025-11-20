@@ -14,17 +14,18 @@ A powerful document cropping tool that uses [Mindee's doctr](https://github.com/
 
 ## Installation
 
-The script will automatically install `python-doctr[torch]` if not already installed. You also need:
-
+1. Clone the repository:
 ```bash
-pip install pillow matplotlib numpy
+git clone <repository-url>
+cd crop-image
 ```
 
-For full functionality with PyTorch backend:
-
+2. Install dependencies:
 ```bash
-pip install python-doctr[torch]
+pip install -r requirements.txt
 ```
+
+The script will automatically install `python-doctr[torch]` if not already installed, but it's recommended to install from requirements.txt for consistency.
 
 ## Usage
 
@@ -308,6 +309,25 @@ When using `--show` or `--show-ocr`:
 - NumPy
 - Matplotlib
 - python-doctr[torch] (auto-installed if missing)
+
+## Project Structure
+
+```
+crop-image/
+├── doctr_crop.py          # Main script
+├── requirements.txt       # Dependencies
+├── examples/              # Example scripts
+└── docs/                  # Additional documentation
+```
+
+See [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) for detailed structure information.
+
+## Examples
+
+Additional example scripts are available in the `examples/` directory:
+- `examples/doctr_example.py` - Simple doctr usage example
+- `examples/a.py` - Deepdoctection example
+- `examples/doclayout_yolo_demo.py` - YOLO layout detection demo
 
 ## License
 

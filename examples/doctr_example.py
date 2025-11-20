@@ -15,7 +15,9 @@ model = ocr_predictor(pretrained=True)
 print("Model loaded!")
 
 # Process image
-image_path = "test.png"
+# Note: Update this path to point to your image file
+# You can use a relative path from the project root or an absolute path
+image_path = "../test.png"  # Update this to your image path
 print(f"\nProcessing: {image_path}")
 
 # Get image dimensions for normalization conversion
