@@ -37,12 +37,12 @@ python doctr_crop.py <image_path> <prompt> [options]
 
 **Simple example:**
 ```bash
-python doctr_crop.py test.png "invoice number" --output output/cropped.png
+python doctr_crop.py input/test.png "invoice number" --output output/cropped.png
 ```
 
 **Display results:**
 ```bash
-python doctr_crop.py test.png "total amount" --show
+python doctr_crop.py input/test.png "total amount" --show
 ```
 
 ### Multi-term Search
@@ -50,7 +50,7 @@ python doctr_crop.py test.png "total amount" --show
 Search for multiple terms and automatically group nearby matches:
 
 ```bash
-python doctr_crop.py test.png "name, address, phone" --output output/cropped.png
+python doctr_crop.py input/test.png "name, address, phone" --output output/cropped.png
 ```
 
 **Real-world example:**
@@ -93,7 +93,7 @@ Cropped area: (915, 173, 1215, 304)
 | Option | Short | Description | Default |
 |--------|-------|-------------|---------|
 | `--output` | `-o` | Output path for cropped image | None (display only) |
-| `--padding` | `-p` | Padding around the cropped area (pixels) | 20 |
+| `--padding` | `-p` | Padding around the cropped area (pixels) | 30 |
 | `--match-mode` | | Text matching mode: `exact` or `contains` | `contains` |
 | `--group-distance` | | Maximum distance for grouping matches (pixels) | 250.0 |
 | `--group-horizontal-gap` | | Maximum horizontal gap for items in same row (pixels) | 400.0 |
@@ -119,11 +119,11 @@ python doctr_crop.py form.png "first name, last name, email" \
 
 **Complex form field extraction:**
 ```bash
-python doctr_crop.py application.png "Individual Credit, Joint credit, community property state, business application" \
+python doctr_crop.py input/test.png "Individual Credit, Joint credit, community property state, business application" \
   --group-distance 250 \
   --group-horizontal-gap 400 \
   --group-vertical-gap 60 \
-  --padding 20 \
+  --padding 30 \
   --output output/credit_fields.png \
   --show
 ```
@@ -135,7 +135,7 @@ python doctr_crop.py document.png --show-ocr --save-ocr ocr_visualization.png
 
 **Search and display:**
 ```bash
-python doctr_crop.py test.png "payment terms" --show --output terms.png
+python doctr_crop.py input/test.png "payment terms" --show --output output/terms.png
 ```
 
 ## How It Works
@@ -205,20 +205,21 @@ The script assigns different scores based on match quality:
 For multi-term searches, groups are ranked by a relevance score calculated as:
 
 ```
-relevance = (unique_terms_matched × 40) + (quality_ratio × 30) + (avg_score × 0.2) + (max_score × 0.1)
+relevance = (unique_terms_matched × 50) + (quality_ratio × 30) + (avg_score × 0.15) + (max_score × 0.05)
 ```
 
 **Components:**
-- **Unique terms matched** (40 points per term): Most important factor - prioritizes groups that match more unique search terms
+- **Unique terms matched** (50 points per term): Most important factor - prioritizes groups that match more unique search terms
 - **Quality ratio** (up to 30 points): Ratio of unique prompt words to total matches (fewer false positives = higher score)
-- **Average score** (up to 20 points): Average match quality in the group
-- **Maximum score** (up to 10 points): Best individual match score in the group
+- **Average score** (up to 15 points): Average match quality in the group
+- **Maximum score** (up to 5 points): Best individual match score in the group
 
 **Bonuses:**
-- +15 points if 2+ unique terms matched
-- +20 additional points if 3+ unique terms matched
+- +20 points if 2+ unique terms matched
+- +30 additional points if 3+ unique terms matched
+- +40 additional points if 4+ unique terms matched
 
-**Example:** A group matching 2 unique terms with high quality will score around 47-50, while a group matching 4 unique terms can score 80+.
+**Example:** A group matching 2 unique terms with high quality will score around 120-150, while a group matching 4 unique terms can score 250+.
 
 ## Output
 
@@ -228,7 +229,7 @@ The script provides detailed console output and optional visualizations:
 
 **OCR Statistics:**
 ```
-Processing image: test.png
+Processing image: input/test.png
 Loading doctr OCR model...
 Model loaded!
 Performing OCR...
@@ -255,6 +256,15 @@ Texts: joint credit. | Business Application
 Bounding box: (935.25, 193.33984375, 1195.75, 284.921875)
 Cropping image...
 Cropped area: (915, 173, 1215, 304)
+
+============================================================
+Processing Times:
+  OCR: 2.45s
+  Matching: 0.12s
+  Cropping: 0.01s
+  Total: 2.58s
+============================================================
+
 Saved cropped image to: output/cropped.png
 ```
 
@@ -292,7 +302,7 @@ When using `--show` or `--show-ocr`:
 
 5. **Visualize OCR first**: Use `--show-ocr` to understand how text is detected
    ```bash
-   python doctr_crop.py document.png --show-ocr
+   python doctr_crop.py input/test.png --show-ocr
    ```
 
 ## Limitations
@@ -318,18 +328,29 @@ crop-image/
 ├── requirements.txt       # Dependencies
 ├── input/                 # Sample/test images
 ├── examples/              # Example scripts
-├── docs/                  # Additional documentation
 └── output/                # Generated output (gitignored)
 ```
 
-See [docs/PROJECT_STRUCTURE.md](docs/PROJECT_STRUCTURE.md) for detailed structure information.
+### Directory Details
 
-## Examples
+- **`doctr_crop.py`**: The main document cropping tool with full CLI support
+- **`input/`**: Contains sample and test images (test.png, test2.png, test3.png)
+- **`examples/`**: Example scripts demonstrating different document processing approaches
+  - `doctr_example.py` - Simple doctr usage example
+  - `a.py` - Deepdoctection example
+  - `doclayout_yolo_demo.py` - YOLO layout detection demo
+  - `archive/` - Old versions of scripts
+- **`output/`**: Generated output files (cropped images, OCR visualizations, etc.)
 
-Additional example scripts are available in the `examples/` directory:
-- `examples/doctr_example.py` - Simple doctr usage example
-- `examples/a.py` - Deepdoctection example
-- `examples/doclayout_yolo_demo.py` - YOLO layout detection demo
+## Additional Examples
+
+Example scripts demonstrating different document processing approaches are available in the `examples/` directory:
+
+- **`examples/doctr_example.py`** - Simple doctr OCR usage example
+- **`examples/a.py`** - Deepdoctection library example (requires `deepdoctection` package)
+- **`examples/doclayout_yolo_demo.py`** - YOLO-based layout detection demo (requires `doclayout-yolo` package)
+
+See `examples/README.md` for more details on running these examples.
 
 ## License
 
