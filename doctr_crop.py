@@ -909,9 +909,18 @@ def main():
     
     print(f"Cropped area: {metadata['cropped_bbox']}")
     
-    # Print processing times
+    # Print processing times and search info
     print(f"\n{'='*60}")
-    print("Processing Times:")
+    print("RESULTS SUMMARY")
+    print(f"{'='*60}")
+    print(f"Search prompt: '{args.prompt}'")
+    print(f"Match type: {match.get('type', 'unknown')}")
+    if match_count > 1:
+        print(f"Items grouped: {match_count}")
+    print(f"Relevance score: {match.get('relevance', match.get('score', 0)):.1f}")
+    print(f"Bounding box: {match['bbox']}")
+    print(f"Cropped area: {metadata['cropped_bbox']}")
+    print(f"\nProcessing Times:")
     print(f"  OCR: {ocr_time:.2f}s")
     print(f"  Matching: {match_time:.2f}s")
     print(f"  Cropping: {crop_time:.2f}s")
@@ -924,6 +933,16 @@ def main():
         output_path.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(cropped).save(output_path)
         print(f"\nSaved cropped image to: {output_path}")
+    else:
+        # Auto-generate filename with prompt if no output specified
+        # Clean prompt for filename (remove special characters)
+        clean_prompt = "".join(c for c in args.prompt if c.isalnum() or c in (' ', '-', '_')).rstrip()
+        clean_prompt = clean_prompt.replace(' ', '_')[:50]  # Limit length
+        auto_filename = f"cropped_{clean_prompt}.png"
+        output_path = Path("output") / auto_filename
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(cropped).save(output_path)
+        print(f"\nAuto-saved cropped image to: {output_path}")
     
     if args.show or not args.output:
         # Display results
@@ -932,7 +951,9 @@ def main():
         # Original image with highlighted area
         original_img = Image.open(args.image_path)
         axes[0].imshow(original_img)
-        axes[0].set_title("Original Image with Match Highlighted", fontsize=14)
+        # Include prompt in title
+        title = f"Search: '{args.prompt[:50]}{'...' if len(args.prompt) > 50 else ''}'"
+        axes[0].set_title(title, fontsize=12)
         
         # Draw bounding box
         x1, y1, x2, y2 = match['bbox']
@@ -956,7 +977,17 @@ def main():
         
         # Cropped image
         axes[1].imshow(cropped)
-        axes[1].set_title(f"Cropped Area\nMatch: '{match['text']}'", fontsize=14)
+        crop_title = f"Cropped Result\n"
+        if match_count > 1:
+            crop_title += f"{match_count} items grouped"
+        else:
+            crop_title += f"Match: '{match['text'][:40]}{'...' if len(match['text']) > 40 else ''}'"
+        
+        # Add processing times and relevance info
+        total_time = ocr_time + match_time + crop_time
+        crop_title += f"\nRelevance: {match.get('relevance', match.get('score', 0)):.1f}"
+        crop_title += f"\nTotal: {total_time:.2f}s (OCR: {ocr_time:.2f}s, Match: {match_time:.2f}s, Crop: {crop_time:.2f}s)"
+        axes[1].set_title(crop_title, fontsize=10)
         axes[1].axis('off')
         
         plt.tight_layout()
