@@ -1,0 +1,36 @@
+
+
+python grid_crop.py input/test.png "residential status"
+python grid_crop.py input/test.png "vehicle identification number" --threshold 0.05 --output output/cropped
+python grid_crop.py input/test.png "prompt" --no-display
+
+
+----------------------
+
+
+python doctr_crop.py input/test.png "extract residential status, return the option wherever the checkboxes is checked" --show --split-method fixed
+python doctr_crop.py input/test4.png "buyer signs, date" --show --split-method fixed
+python doctr_crop.py input/test.png "residential status, homeowner, rent, family, other" --show --split-method fixed
+python doctr_crop.py input/test.png "search term" --split-method ocr_lines --line-merge-threshold 10
+python doctr_crop.py input/test.png "customer signature area" --match-mode contains
+python doctr_crop.py input/test.png "total payment amount" --match-mode contains
+python doctr_crop.py input/test.png "VIN number, vehicle year, make and model" --show --split-method fixed
+python doctr_crop.py input/test.png "signature" --match-mode contains
+python doctr_crop.py input/test.png "area where customer signs" --match-mode contains
+
+
+python doctr_crop.py input/test.png "residential status" --use-semantic
+python doctr_crop.py input/test.png "homeowner" --use-semantic --text-weight 0.3 --semantic-weight 0.7
+python doctr_crop.py input/test.png "residential status"
+python doctr_crop.py input/test16.png "What is the function of the Woodward governor control described in Step 6 of the control philosophy?" --show --split-method fixed --use-semantic
+----------------------
+# Additional examples
+python doctr_crop.py input/test.png "VIN" --show --output output/cropped_vin.png
+python doctr_crop.py input/test.png "signature" --show --no-split
+python doctr_crop.py input/test.png "customer name, address, phone" --show --group-distance 300
+python doctr_crop.py input/test.png "total amount" --show-ocr --save-ocr output/ocr_viz.png
+
+----------------------
+# Other crop scripts (if available)
+# python doctr_embedding_crop.py input/test.png "residential status"
+# python doctr_zoom_crop.py input/test.png "Customer Signature" --zoom-factor 3.0 --show

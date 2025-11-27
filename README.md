@@ -9,8 +9,11 @@ A powerful document cropping tool that uses [Mindee's doctr](https://github.com/
 - **Multi-term Search**: Search for multiple comma-separated terms and automatically group nearby matches
 - **Smart Grouping**: Groups nearby matches together to form complete regions (useful for form fields, tables, etc.)
 - **Relevance Scoring**: Advanced scoring system to rank matches by quality and relevance
+- **Horizontal Section Splitting**: Multiple methods to split large documents into sections for better OCR accuracy
+- **Bbox Expansion**: Automatically expands bounding boxes to include associated values
 - **Visualization**: Visualize OCR results and cropping regions with bounding boxes
 - **Flexible Cropping**: Configurable padding and automatic region detection
+- **Refactored Codebase**: Clean, maintainable code with helper functions to reduce duplication
 
 ## Installation
 
@@ -92,7 +95,7 @@ Cropped area: (915, 173, 1215, 304)
 
 | Option | Short | Description | Default |
 |--------|-------|-------------|---------|
-| `--output` | `-o` | Output path for cropped image | None (display only) |
+| `--output` | `-o` | Output path for cropped image | None (auto-generated) |
 | `--padding` | `-p` | Padding around the cropped area (pixels) | 30 |
 | `--match-mode` | | Text matching mode: `exact` or `contains` | `contains` |
 | `--group-distance` | | Maximum distance for grouping matches (pixels) | 250.0 |
@@ -101,6 +104,12 @@ Cropped area: (915, 173, 1215, 304)
 | `--show` | | Display the results with matplotlib | False |
 | `--show-ocr` | | Display all OCR results with bounding boxes | False |
 | `--save-ocr` | | Save OCR visualization to file | None |
+| `--split-method` | | Section splitting method: `whitespace`, `lines`, `fixed`, or `ocr_lines` | `whitespace` |
+| `--section-height` | | Height for fixed-height splitting (pixels) | 500 |
+| `--min-section-height` | | Minimum height for a valid section (pixels) | 200 |
+| `--whitespace-threshold` | | Threshold for whitespace detection (pixels) | 50 |
+| `--line-merge-threshold` | | Threshold for merging adjacent OCR lines (pixels) | 40 |
+| `--no-split` | | Disable horizontal splitting and use full-image OCR | False |
 
 ### Examples
 
@@ -128,6 +137,20 @@ python doctr_crop.py input/test.png "Individual Credit, Joint credit, community 
   --show
 ```
 
+**Using section splitting for large documents:**
+```bash
+# Fixed-height sections (good for forms)
+python doctr_crop.py input/test.png "residential status, homeowner, rent, family, other" \
+  --show --split-method fixed --section-height 500
+
+# OCR-based line detection (best accuracy)
+python doctr_crop.py input/test.png "search term" \
+  --split-method ocr_lines --line-merge-threshold 10
+
+# Disable splitting for small documents
+python doctr_crop.py input/test.png "signature" --no-split --show
+```
+
 **View OCR results:**
 ```bash
 python doctr_crop.py document.png --show-ocr --save-ocr ocr_visualization.png
@@ -140,14 +163,26 @@ python doctr_crop.py input/test.png "payment terms" --show --output output/terms
 
 ## How It Works
 
-### 1. OCR Processing
+### 1. Section Splitting (Optional)
 
-- Loads the image and runs doctr OCR model
+For large documents, the tool can split the image into horizontal sections:
+
+- **Whitespace method**: Detects large horizontal gaps between content
+- **Lines method**: Detects separator lines using OpenCV
+- **Fixed method**: Splits into equal-height chunks
+- **OCR lines method**: Uses OCR to detect text lines and create bands
+
+This improves OCR accuracy on large documents by processing smaller regions.
+
+### 2. OCR Processing
+
+- Loads the image (or section) and runs doctr OCR model
 - Extracts words with bounding box coordinates
 - Handles both normalized (0-1) and pixel coordinates automatically
 - Extracts character-level coordinates when available
+- Adjusts coordinates back to original image space if using sections
 
-### 2. Text Matching
+### 3. Text Matching
 
 The matching algorithm uses a multi-tier approach:
 
@@ -165,7 +200,7 @@ The matching algorithm uses a multi-tier approach:
    - Only used if no phrase matches found
    - Supports exact or contains matching
 
-### 3. Multi-term Search
+### 4. Multi-term Search
 
 When multiple comma-separated terms are provided:
 
@@ -180,9 +215,18 @@ When multiple comma-separated terms are provided:
    - Average and maximum match scores
    - Number of matches in group
 
-### 4. Cropping
+### 5. Bounding Box Expansion
 
-- Uses the bounding box of the best match (or grouped matches)
+For the best match, the tool intelligently expands the bounding box:
+
+- Looks for text to the right of the label (same row) - captures values
+- Looks for text below the label (adjacent rows) - captures multi-line content
+- Respects image boundaries
+- Uses configurable tolerance and distance parameters
+
+### 6. Cropping
+
+- Uses the expanded bounding box of the best match (or grouped matches)
 - Adds configurable padding around the region
 - Ensures coordinates stay within image bounds
 - Returns both the cropped image and metadata
@@ -290,17 +334,23 @@ When using `--show` or `--show-ocr`:
 2. **Multi-term for forms**: Use comma-separated terms for form fields
    - Example: "first name, last name, date of birth"
 
-3. **Adjust grouping parameters**: For documents with:
+3. **Choose the right split method**:
+   - **`--split-method fixed`**: Best for structured forms with regular layout
+   - **`--split-method ocr_lines`**: Best accuracy, uses OCR to detect text lines
+   - **`--split-method whitespace`**: Good for documents with clear section separators
+   - **`--no-split`**: Use for small documents or single-section pages
+
+4. **Adjust grouping parameters**: For documents with:
    - Wide spacing: Increase `--group-horizontal-gap`
    - Tall forms: Increase `--group-vertical-gap`
    - Scattered fields: Increase `--group-distance`
 
-4. **Use exact mode for precise matches**: When you know the exact text format
+5. **Use exact mode for precise matches**: When you know the exact text format
    ```bash
    --match-mode exact
    ```
 
-5. **Visualize OCR first**: Use `--show-ocr` to understand how text is detected
+6. **Visualize OCR first**: Use `--show-ocr` to understand how text is detected
    ```bash
    python doctr_crop.py input/test.png --show-ocr
    ```
@@ -311,6 +361,31 @@ When using `--show` or `--show-ocr`:
 - Very small text or poor contrast may not be detected accurately
 - Grouping parameters may need tuning for different document layouts
 - The script uses the best match (highest score) - you may need to adjust if multiple regions match
+
+## Code Architecture
+
+The codebase has been refactored for maintainability and reduced duplication:
+
+### Helper Functions
+
+The following helper functions reduce code duplication and improve testability:
+
+- **`_merge_bboxes(bboxes)`**: Merges multiple bounding boxes into one encompassing box
+- **`_get_phrase_bbox(words, start_idx, count)`**: Gets bbox for consecutive words  
+- **`_extract_unique_search_terms(matches)`**: Extracts unique search terms from matches
+- **`_merge_group_pair(group1, group2)`**: Merges two match groups into one
+- **`_recalculate_relevance(groups)`**: Recalculates relevance scores for groups
+- **`_adjust_match_coordinates(match, offset)`**: Adjusts coordinates from section to image space
+- **`_get_ocr_result_for_expansion(args, ocr_result, image_path)`**: Gets OCR result for bbox expansion
+
+### Main Processing Functions
+
+- **`extract_text_with_coordinates()`**: OCR processing with coordinate extraction
+- **`find_matching_areas()`**: Text matching with multiple strategies
+- **`group_nearby_matches()`**: Spatial clustering of matches
+- **`detect_horizontal_sections()`**: Section splitting with multiple methods
+- **`expand_bbox_for_values()`**: Intelligent bbox expansion for labels and values
+- **`crop_image_area()`**: Image cropping with padding
 
 ## Requirements
 

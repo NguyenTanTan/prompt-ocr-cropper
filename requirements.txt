@@ -9,3 +9,7 @@ matplotlib>=3.3.0
 # OCR library with PyTorch backend
 # This will automatically install PyTorch and related dependencies
 python-doctr[torch]>=0.7.0
+
+# Optional: Semantic similarity (for hybrid OCR + semantic scoring)
+# Uncomment to enable --use-semantic flag in doctr_crop.py
+sentence-transformers>=2.0.0

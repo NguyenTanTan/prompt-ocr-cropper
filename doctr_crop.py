@@ -2,6 +2,8 @@
 Document cropping using Mindee's doctr library.
 Extracts text with character-level coordinates, finds areas matching a prompt,
 and crops the image area.
+
+Enhanced with semantic similarity scoring using sentence-transformers.
 """
 
 import numpy as np
@@ -21,8 +23,41 @@ except ImportError:
     from doctr.io import DocumentFile
     from doctr.models import ocr_predictor
 
+# Optional: sentence-transformers for semantic similarity
+_sentence_transformers_available = False
+try:
+    from sentence_transformers import SentenceTransformer
+    _sentence_transformers_available = True
+except ImportError:
+    SentenceTransformer = None
 
-def extract_text_with_coordinates(image_path: str, model=None):
+# Constants
+DEFAULT_PADDING = 30
+DEFAULT_GROUP_DISTANCE = 250.0
+DEFAULT_GROUP_HORIZONTAL_GAP = 400.0
+DEFAULT_GROUP_VERTICAL_GAP = 60.0
+DEFAULT_MIN_SCORE = 15.0
+DEFAULT_SECTION_HEIGHT = 500
+DEFAULT_MIN_SECTION_HEIGHT = 200
+DEFAULT_WHITESPACE_THRESHOLD = 50
+DEFAULT_LINE_MERGE_THRESHOLD = 40
+
+# Expansion parameters
+DEFAULT_MAX_RIGHTWARD = 600
+DEFAULT_MAX_DOWNWARD = 150
+DEFAULT_SAME_ROW_TOLERANCE = 40
+DEFAULT_MAX_VALUE_DISTANCE = 1200
+
+# Semantic similarity parameters
+DEFAULT_TEXT_WEIGHT = 0.5
+DEFAULT_SEMANTIC_WEIGHT = 0.5
+DEFAULT_EMBEDDING_MODEL = 'sentence-transformers/all-MiniLM-L6-v2'
+
+# Global cache for embedding model
+_embedding_model_cache = None
+
+
+def extract_text_with_coordinates(image_path: str, model=None) -> Dict:
     """
     Extract text with character-level coordinates using doctr.
     
@@ -42,21 +77,13 @@ def extract_text_with_coordinates(image_path: str, model=None):
         model = ocr_predictor(pretrained=True)
         print("Model loaded!")
     
-    # Get image dimensions
     img = Image.open(image_path)
     img_width, img_height = img.size
-    
-    # Load document
     doc = DocumentFile.from_images(image_path)
-    
-    # Perform OCR
     print("Performing OCR...")
     result = model(doc)
     
-    # Extract words and characters with coordinates
-    words = []
-    characters = []
-    full_text_parts = []
+    words, characters, full_text_parts = [], [], []
     
     for page in result.pages:
         for block in page.blocks:
@@ -65,99 +92,312 @@ def extract_text_with_coordinates(image_path: str, model=None):
                 for word in line.words:
                     word_text = word.value
                     word_geometry = word.geometry
-                    
-                    # Get word bounding box coordinates
-                    # geometry is typically normalized coordinates (0-1) or polygon
-                    coords = word_geometry
-                    if isinstance(coords, (list, tuple)) and len(coords) > 0:
-                        if isinstance(coords[0], (list, tuple)) or (hasattr(coords[0], '__iter__') and not isinstance(coords[0], str)):
-                            # Polygon format: [[x1,y1], [x2,y2], [x3,y3], [x4,y4]] or tuple of tuples
-                            # Extract x, y values (handle numpy types)
-                            xs = []
-                            ys = []
-                            for p in coords:
-                                if hasattr(p, '__iter__') and not isinstance(p, str):
-                                    p_list = list(p)
-                                    xs.append(float(p_list[0]))
-                                    ys.append(float(p_list[1]))
-                                else:
-                                    break
-                            
-                            if xs and ys:
-                                # Check if normalized (0-1 range) or pixel coordinates
-                                # If max > 1, likely pixel coordinates; otherwise normalized
-                                max_x, max_y = max(xs), max(ys)
-                                if max_x <= 1.0 and max_y <= 1.0:
-                                    # Normalized coordinates - convert to pixel coordinates
-                                    bbox = (min(xs) * img_width, min(ys) * img_height, 
-                                           max(xs) * img_width, max(ys) * img_height)
-                                else:
-                                    # Pixel coordinates
-                                    bbox = (min(xs), min(ys), max(xs), max(ys))
-                            else:
-                                continue
-                        else:
-                            # Already bbox format: [x1, y1, x2, y2] - check if normalized
-                            coords_list = [float(c) for c in coords]
-                            if len(coords_list) == 4:
-                                if max(coords_list) <= 1.0:
-                                    # Normalized - convert to pixel coordinates
-                                    bbox = (coords_list[0] * img_width, coords_list[1] * img_height,
-                                           coords_list[2] * img_width, coords_list[3] * img_height)
-                                else:
-                                    # Pixel coordinates
-                                    bbox = tuple(coords_list)
-                            else:
-                                continue
-                    else:
+                    # Handle word bbox extraction
+                    bbox = _extract_bbox(word_geometry, img_width, img_height)
+                    if not bbox:
                         continue
                     
                     words.append({
                         'text': word_text,
                         'bbox': bbox,
-                        'confidence': word.confidence if hasattr(word, 'confidence') else None
+                        'confidence': getattr(word, 'confidence', None)
                     })
-                    
                     line_text += word_text + " "
-                    
-                    # Extract character-level coordinates if available
-                    if hasattr(word, 'chars') or hasattr(word, 'characters'):
-                        chars = getattr(word, 'chars', None) or getattr(word, 'characters', None)
-                        if chars:
-                            for char in chars:
-                                char_geometry = char.geometry if hasattr(char, 'geometry') else None
-                                if char_geometry:
-                                    if hasattr(char_geometry, 'bbox'):
-                                        char_bbox = char_geometry.bbox
-                                    else:
-                                        coords = char_geometry
-                                        if isinstance(coords, (list, tuple)) and len(coords) > 0:
-                                            if isinstance(coords[0], (list, tuple)):
-                                                xs = [p[0] for p in coords]
-                                                ys = [p[1] for p in coords]
-                                                char_bbox = (min(xs), min(ys), max(xs), max(ys))
-                                            else:
-                                                char_bbox = tuple(coords)
-                                        else:
-                                            continue
-                                    
-                                    characters.append({
-                                        'text': char.value if hasattr(char, 'value') else str(char),
-                                        'bbox': char_bbox,
-                                        'confidence': char.confidence if hasattr(char, 'confidence') else None
-                                    })
-                
+                    # Extract char boxes if possible
+                    chars = getattr(word, 'chars', None) or getattr(word, 'characters', None)
+                    if chars:
+                        _append_chars_with_bbox(characters, chars)
                 full_text_parts.append(line_text.strip())
     
     full_text = "\n".join(full_text_parts)
-    
     return {
         'words': words,
         'characters': characters,
         'full_text': full_text,
         'image_size': (img_width, img_height),
-        'model': model  # Return model for reuse
+        'model': model
     }
+
+def _extract_bbox(geometry, img_width, img_height):
+    """Extract and convert bounding box from geometry info."""
+    if isinstance(geometry, (list, tuple)) and geometry:
+        if isinstance(geometry[0], (list, tuple)) or (hasattr(geometry[0], '__iter__') and not isinstance(geometry[0], str)):
+            xs, ys = [], []
+            for p in geometry:
+                if hasattr(p, '__iter__') and not isinstance(p, str):
+                    px, py = float(p[0]), float(p[1])
+                    xs.append(px)
+                    ys.append(py)
+                else:
+                    break
+            if xs and ys:
+                max_x, max_y = max(xs), max(ys)
+                if max_x <= 1.0 and max_y <= 1.0:
+                    return (min(xs) * img_width, min(ys) * img_height,
+                            max(xs) * img_width, max(ys) * img_height)
+                else:
+                    return (min(xs), min(ys), max(xs), max(ys))
+        else:
+            coords_list = [float(c) for c in geometry]
+            if len(coords_list) == 4:
+                if max(coords_list) <= 1.0:
+                    return (coords_list[0] * img_width, coords_list[1] * img_height,
+                            coords_list[2] * img_width, coords_list[3] * img_height)
+                else:
+                    return tuple(coords_list)
+    return None
+
+def _append_chars_with_bbox(char_list, chars):
+    for char in chars:
+        cg = getattr(char, 'geometry', None)
+        if cg is not None:
+            if hasattr(cg, 'bbox'):
+                char_bbox = cg.bbox
+            else:
+                coords = cg
+                if isinstance(coords, (list, tuple)) and coords:
+                    if isinstance(coords[0], (list, tuple)):
+                        xs = [p[0] for p in coords]
+                        ys = [p[1] for p in coords]
+                        char_bbox = (min(xs), min(ys), max(xs), max(ys))
+                    else:
+                        char_bbox = tuple(coords)
+                else:
+                    continue
+            char_list.append({
+                'text': getattr(char, 'value', str(char)),
+                'bbox': char_bbox,
+                'confidence': getattr(char, 'confidence', None)
+            })
+
+
+# ============================================================================
+# HELPER FUNCTIONS FOR REDUCING CODE DUPLICATION
+# ============================================================================
+
+def _merge_bboxes(bboxes: List[Tuple[float, float, float, float]]) -> Tuple[float, float, float, float]:
+    """
+    Merge multiple bounding boxes into a single bounding box that encompasses all.
+    
+    Args:
+        bboxes: List of bounding boxes in format (x1, y1, x2, y2)
+    
+    Returns:
+        Merged bounding box (x1, y1, x2, y2)
+    """
+    if not bboxes:
+        return (0, 0, 0, 0)
+    
+    x1 = min(b[0] for b in bboxes)
+    y1 = min(b[1] for b in bboxes)
+    x2 = max(b[2] for b in bboxes)
+    y2 = max(b[3] for b in bboxes)
+    
+    return (x1, y1, x2, y2)
+
+
+def _get_phrase_bbox(words: List[Dict], start_idx: int, count: int) -> Tuple[float, float, float, float]:
+    """
+    Get bounding box for a phrase consisting of consecutive words.
+    
+    Args:
+        words: List of word dictionaries with 'bbox' keys
+        start_idx: Starting index in the words list
+        count: Number of consecutive words to include
+    
+    Returns:
+        Bounding box (x1, y1, x2, y2) encompassing all words in the phrase
+    """
+    bboxes = [w['bbox'] for w in words[start_idx:start_idx + count]]
+    return _merge_bboxes(bboxes)
+
+
+def _extract_unique_search_terms(matches: List[Dict]) -> set:
+    """
+    Extract unique search terms from a list of matches.
+    
+    Args:
+        matches: List of match dictionaries
+    
+    Returns:
+        Set of unique search terms found in the matches
+    """
+    unique_terms = set()
+    for m in matches:
+        if 'search_term' in m:
+            unique_terms.add(m['search_term'])
+        elif 'matched_prompt_word' in m:
+            unique_terms.add(m['matched_prompt_word'])
+    return unique_terms
+
+
+def _merge_group_pair(group1: Dict, group2: Dict) -> Dict:
+    """
+    Merge two match groups into a single group.
+    
+    Args:
+        group1: First match group dictionary
+        group2: Second match group dictionary
+    
+    Returns:
+        Merged group dictionary
+    """
+    all_matches = group1.get('matches', []) + group2.get('matches', [])
+    all_bboxes = [group1['bbox'], group2['bbox']]
+    merged_bbox = _merge_bboxes(all_bboxes)
+    combined_text = group1.get('text', '') + ' | ' + group2.get('text', '')
+    
+    return {
+        'type': 'grouped_merged',
+        'text': combined_text,
+        'bbox': merged_bbox,
+        'matches': all_matches,
+        'match_count': len(all_matches),
+        'score': max(group1.get('score', 0), group2.get('score', 0))
+    }
+
+
+def _recalculate_relevance(groups: List[Dict]) -> None:
+    """
+    Recalculate relevance scores for all groups in-place.
+    
+    Args:
+        groups: List of group dictionaries to update
+    """
+    for group in groups:
+        group['relevance'] = calculate_group_relevance(group)
+
+
+def _adjust_match_coordinates(match: Dict, offset: Tuple[int, int]) -> None:
+    """
+    Adjust match coordinates from section space to original image space in-place.
+    
+    Args:
+        match: Match dictionary with 'bbox' key
+        offset: (offset_x, offset_y) from the section crop operation
+    """
+    match['bbox'] = adjust_section_coordinates(match['bbox'], offset)
+    if 'matches' in match:
+        for sub_match in match['matches']:
+            if 'bbox' in sub_match:
+                sub_match['bbox'] = adjust_section_coordinates(sub_match['bbox'], offset)
+
+
+def _get_ocr_result_for_expansion(args, ocr_result: Optional[Dict], image_path: str) -> Dict:
+    """
+    Get OCR result for bbox expansion, loading if necessary.
+    
+    Args:
+        args: Arguments object with 'no_split' flag
+        ocr_result: Existing OCR result (if available)
+        image_path: Path to the image file
+    
+    Returns:
+        OCR result dictionary
+    """
+    if not args.no_split:
+        print("Performing OCR on full image for value expansion...")
+        return extract_text_with_coordinates(image_path)
+    else:
+        return ocr_result if ocr_result else extract_text_with_coordinates(image_path)
+
+
+def initialize_embedding_model(model_name: str = DEFAULT_EMBEDDING_MODEL):
+    """
+    Initialize sentence embedding model (cached globally).
+    
+    Args:
+        model_name: Name of the sentence-transformers model to load
+    
+    Returns:
+        SentenceTransformer model instance or None if not available
+    """
+    global _embedding_model_cache
+    
+    if not _sentence_transformers_available:
+        print("Warning: sentence-transformers not available. Install with: pip install sentence-transformers")
+        return None
+    
+    if _embedding_model_cache is None:
+        print(f"Loading sentence embedding model: {model_name}...")
+        _embedding_model_cache = SentenceTransformer(model_name)
+        print("Embedding model loaded!")
+    
+    return _embedding_model_cache
+
+
+def calculate_semantic_similarity(text1: str, text2: str, model=None) -> float:
+    """
+    Calculate semantic similarity between two texts using sentence embeddings.
+    
+    Args:
+        text1: First text (e.g., prompt)
+        text2: Second text (e.g., extracted text)
+        model: Optional pre-loaded SentenceTransformer model
+    
+    Returns:
+        Similarity score between 0 and 1 (higher is better)
+    """
+    if not _sentence_transformers_available:
+        return 0.0
+    
+    if model is None:
+        model = initialize_embedding_model()
+        if model is None:
+            return 0.0
+    
+    try:
+        # Encode both texts
+        embeddings = model.encode([text1, text2], convert_to_numpy=True)
+        
+        # Calculate cosine similarity
+        similarity = np.dot(embeddings[0], embeddings[1]) / (
+            np.linalg.norm(embeddings[0]) * np.linalg.norm(embeddings[1])
+        )
+        
+        return float(similarity)
+    except Exception as e:
+        print(f"Warning: Error calculating semantic similarity: {e}")
+        return 0.0
+
+
+def calculate_hybrid_score(match: Dict, prompt: str,
+                          text_weight: float = DEFAULT_TEXT_WEIGHT,
+                          semantic_weight: float = DEFAULT_SEMANTIC_WEIGHT,
+                          embedding_model=None) -> Tuple[float, float]:
+    """
+    Calculate hybrid score combining text matching and semantic similarity.
+    
+    Args:
+        match: Match dictionary with 'text' and 'score' keys
+        prompt: Original search prompt
+        text_weight: Weight for text matching score (0-1)
+        semantic_weight: Weight for semantic similarity score (0-1)
+        embedding_model: Optional pre-loaded embedding model
+    
+    Returns:
+        Tuple of (hybrid_score, semantic_score_percentage)
+        - hybrid_score: Weighted combination (0-100 range)
+        - semantic_score_percentage: Raw semantic similarity (0-100 range)
+    """
+    # Get original text matching score (already 0-100 range)
+    text_score = match.get('score', 0)
+    
+    # Calculate semantic similarity (0-1 range)
+    matched_text = match.get('text', '')
+    semantic_sim = calculate_semantic_similarity(
+        prompt.lower(), 
+        matched_text.lower(), 
+        embedding_model
+    )
+    
+    # Convert semantic similarity to 0-100 range
+    semantic_score = semantic_sim * 100
+    
+    # Weighted combination
+    hybrid_score = (text_weight * text_score) + (semantic_weight * semantic_score)
+    
+    return hybrid_score, semantic_score
 
 
 def calculate_group_relevance(group: Dict) -> float:
@@ -323,10 +563,7 @@ def group_nearby_matches(matches: List[Dict], max_distance: float = 200.0,
         # Create combined bounding box for the group
         if group:
             all_bboxes = [m['bbox'] for m in group]
-            x1 = min(b[0] for b in all_bboxes)
-            y1 = min(b[1] for b in all_bboxes)
-            x2 = max(b[2] for b in all_bboxes)
-            y2 = max(b[3] for b in all_bboxes)
+            merged_bbox = _merge_bboxes(all_bboxes)
             
             # Combine all texts
             combined_text = " | ".join([m['text'] for m in group])
@@ -334,7 +571,7 @@ def group_nearby_matches(matches: List[Dict], max_distance: float = 200.0,
             groups.append({
                 'type': 'grouped',
                 'text': combined_text,
-                'bbox': (x1, y1, x2, y2),
+                'bbox': merged_bbox,
                 'matches': group,
                 'match_count': len(group),
                 'score': max(m.get('score', 0) for m in group)  # Use highest score
@@ -343,8 +580,7 @@ def group_nearby_matches(matches: List[Dict], max_distance: float = 200.0,
     # Calculate relevance score for each group
     # Groups with higher average score and better match quality are better
     # For multi-term searches, prioritize groups that match more unique search terms
-    for group in groups:
-        group['relevance'] = calculate_group_relevance(group)
+    _recalculate_relevance(groups)
     
     # Sort groups by relevance (prefer groups that match more unique search terms)
     groups.sort(key=lambda x: x.get('relevance', 0), reverse=True)
@@ -432,39 +668,13 @@ def find_matching_areas(ocr_result: Dict, prompt: str, match_mode: str = "contai
                         
                         if distance < 300 or (same_row and abs(center1_x - center2_x) < 800):
                             # Get unique terms from each group
-                            terms1 = set()
-                            terms2 = set()
-                            for m in group1.get('matches', []):
-                                if 'search_term' in m:
-                                    terms1.add(m['search_term'])
-                                elif 'matched_prompt_word' in m:
-                                    terms1.add(m['matched_prompt_word'])
-                            for m in group2.get('matches', []):
-                                if 'search_term' in m:
-                                    terms2.add(m['search_term'])
-                                elif 'matched_prompt_word' in m:
-                                    terms2.add(m['matched_prompt_word'])
+                            terms1 = _extract_unique_search_terms(group1.get('matches', []))
+                            terms2 = _extract_unique_search_terms(group2.get('matches', []))
                             
                             # Merge if they have different terms (or if on same row)
                             if terms1 != terms2 or same_row:
                                 # Merge the groups
-                                all_matches_merged = current_group.get('matches', []) + group2.get('matches', [])
-                                all_bboxes = [current_group['bbox'], group2['bbox']]
-                                x1 = min(b[0] for b in all_bboxes)
-                                y1 = min(b[1] for b in all_bboxes)
-                                x2 = max(b[2] for b in all_bboxes)
-                                y2 = max(b[3] for b in all_bboxes)
-                                
-                                combined_text = current_group.get('text', '') + ' | ' + group2.get('text', '')
-                                
-                                current_group = {
-                                    'type': 'grouped_merged',
-                                    'text': combined_text,
-                                    'bbox': (x1, y1, x2, y2),
-                                    'matches': all_matches_merged,
-                                    'match_count': len(all_matches_merged),
-                                    'score': max(current_group.get('score', 0), group2.get('score', 0))
-                                }
+                                current_group = _merge_group_pair(current_group, group2)
                                 used.add(j)
                     
                     merged_groups.append(current_group)
@@ -472,8 +682,7 @@ def find_matching_areas(ocr_result: Dict, prompt: str, match_mode: str = "contai
                 # Use merged groups if they're better, otherwise use original
                 if merged_groups:
                     # Recalculate relevance for merged groups
-                    for group in merged_groups:
-                        group['relevance'] = calculate_group_relevance(group)
+                    _recalculate_relevance(merged_groups)
                     
                     merged_groups.sort(key=lambda x: x.get('relevance', 0), reverse=True)
                     return merged_groups
@@ -496,16 +705,12 @@ def find_matching_areas(ocr_result: Dict, prompt: str, match_mode: str = "contai
             
             # Exact match
             if combined_text == prompt_lower:
-                bboxes = [w['bbox'] for w in words[i:i+len(prompt_words)]]
-                x1 = min(b[0] for b in bboxes)
-                y1 = min(b[1] for b in bboxes)
-                x2 = max(b[2] for b in bboxes)
-                y2 = max(b[3] for b in bboxes)
+                bbox = _get_phrase_bbox(words, i, len(prompt_words))
                 
                 matches.append({
                     'type': 'phrase_exact',
                     'text': " ".join([w['text'] for w in words[i:i+len(prompt_words)]]),
-                    'bbox': (x1, y1, x2, y2),
+                    'bbox': bbox,
                     'confidence': None,
                     'score': 100,  # Highest score for exact phrase match
                     'word_indices': list(range(i, i+len(prompt_words)))
@@ -513,16 +718,12 @@ def find_matching_areas(ocr_result: Dict, prompt: str, match_mode: str = "contai
             
             # Contains match (phrase contains prompt or vice versa)
             elif prompt_lower in combined_text or combined_text in prompt_lower:
-                bboxes = [w['bbox'] for w in words[i:i+len(prompt_words)]]
-                x1 = min(b[0] for b in bboxes)
-                y1 = min(b[1] for b in bboxes)
-                x2 = max(b[2] for b in bboxes)
-                y2 = max(b[3] for b in bboxes)
+                bbox = _get_phrase_bbox(words, i, len(prompt_words))
                 
                 matches.append({
                     'type': 'phrase_contains',
                     'text': " ".join([w['text'] for w in words[i:i+len(prompt_words)]]),
-                    'bbox': (x1, y1, x2, y2),
+                    'bbox': bbox,
                     'confidence': None,
                     'score': 80,  # High score for phrase contains
                     'word_indices': list(range(i, i+len(prompt_words)))
@@ -547,11 +748,7 @@ def find_matching_areas(ocr_result: Dict, prompt: str, match_mode: str = "contai
             # If all words found in order
             if prompt_idx == len(prompt_words) and len(matched_indices) == len(prompt_words):
                 matched_words = [words[idx] for idx in matched_indices]
-                bboxes = [w['bbox'] for w in matched_words]
-                x1 = min(b[0] for b in bboxes)
-                y1 = min(b[1] for b in bboxes)
-                x2 = max(b[2] for b in bboxes)
-                y2 = max(b[3] for b in bboxes)
+                bbox = _merge_bboxes([w['bbox'] for w in matched_words])
                 
                 # Check if this is already found as exact/consecutive match
                 is_duplicate = False
@@ -564,7 +761,7 @@ def find_matching_areas(ocr_result: Dict, prompt: str, match_mode: str = "contai
                     matches.append({
                         'type': 'phrase_gapped',
                         'text': " ".join([w['text'] for w in matched_words]),
-                        'bbox': (x1, y1, x2, y2),
+                        'bbox': bbox,
                         'confidence': None,
                         'score': 70,  # Good score for phrase with gaps
                         'word_indices': matched_indices
@@ -685,6 +882,89 @@ def find_matching_areas(ocr_result: Dict, prompt: str, match_mode: str = "contai
     return matches
 
 
+def find_matching_areas_with_semantic(ocr_result: Dict, prompt: str,
+                                     match_mode: str = "contains",
+                                     multi_term: bool = False,
+                                     use_semantic: bool = True,
+                                     text_weight: float = DEFAULT_TEXT_WEIGHT,
+                                     semantic_weight: float = DEFAULT_SEMANTIC_WEIGHT) -> List[Dict]:
+    """
+    Enhanced version of find_matching_areas with semantic similarity scoring.
+    
+    Combines traditional OCR text matching with semantic similarity using sentence embeddings.
+    This provides more robust matching by considering both exact text matches AND semantic meaning.
+    
+    Args:
+        ocr_result: Result from extract_text_with_coordinates
+        prompt: Text to search for (can be comma-separated for multiple terms)
+        match_mode: "exact" or "contains"
+        multi_term: If True, treat comma-separated terms as separate search terms
+        use_semantic: Whether to use semantic similarity scoring
+        text_weight: Weight for text matching score (0-1, default: 0.5)
+        semantic_weight: Weight for semantic similarity score (0-1, default: 0.5)
+    
+    Returns:
+        List of matching areas with hybrid scores (sorted by score, highest first)
+    """
+    # First, use existing text matching logic to find candidates
+    matches = find_matching_areas(ocr_result, prompt, match_mode, multi_term)
+    
+    if not matches or not use_semantic or not _sentence_transformers_available:
+        if not matches:
+            return matches
+        if not use_semantic:
+            print("Semantic scoring disabled, using text matching only")
+            return matches
+        if not _sentence_transformers_available:
+            print("Warning: sentence-transformers not available, using text matching only")
+            return matches
+    
+    # Initialize embedding model once
+    print(f"Computing semantic similarity (text_weight={text_weight:.2f}, semantic_weight={semantic_weight:.2f})...")
+    embedding_model = initialize_embedding_model()
+    
+    if embedding_model is None:
+        print("Warning: Could not load embedding model, using text matching only")
+        return matches
+    
+    # Calculate hybrid scores for all matches
+    for match in matches:
+        # Get text to compare
+        matched_text = match.get('text', '')
+        
+        # For grouped matches, use combined text from all sub-matches
+        if 'matches' in match and match.get('match_count', 0) > 1:
+            # Combine all texts from sub-matches
+            all_texts = ' '.join([m.get('text', '') for m in match['matches']])
+            matched_text = all_texts if all_texts else matched_text
+        
+        # Calculate hybrid score
+        hybrid_score, semantic_score = calculate_hybrid_score(
+            match, prompt, text_weight, semantic_weight, embedding_model
+        )
+        
+        # Store all scores for transparency
+        match['original_score'] = match.get('score', 0)  # Original text matching score
+        match['semantic_score'] = semantic_score  # Semantic similarity (0-100)
+        match['hybrid_score'] = hybrid_score  # Combined score
+        match['score'] = hybrid_score  # Update main score with hybrid
+    
+    # Re-sort by new hybrid scores
+    type_priority = {'phrase_exact': 4, 'phrase_contains': 3, 'phrase_gapped': 2,
+                     'phrase_grouped': 2, 'word': 0}
+    matches.sort(key=lambda x: (x.get('score', 0), type_priority.get(x['type'], 0)),
+                 reverse=True)
+    
+    # Print top matches with scores
+    print(f"\nTop matches with hybrid scoring:")
+    for i, m in enumerate(matches[:5], 1):
+        text_preview = m['text'][:50] + '...' if len(m['text']) > 50 else m['text']
+        print(f"  {i}. '{text_preview}'")
+        print(f"     Text: {m.get('original_score', 0):.1f} | Semantic: {m.get('semantic_score', 0):.1f} | Hybrid: {m.get('hybrid_score', 0):.1f}")
+    
+    return matches
+
+
 def visualize_ocr_results(image_path: str, ocr_result: Dict, save_path: str = None):
     """
     Visualize all OCR results with bounding boxes on the image.
@@ -746,6 +1026,349 @@ def visualize_ocr_results(image_path: str, ocr_result: Dict, save_path: str = No
         print(f"  ... and {len(words) - 50} more words")
 
 
+def split_image_by_ocr_lines(img_array: np.ndarray, model, image_path: str = None,
+                             line_merge_threshold: int = 10) -> List[Tuple[int, int, int, int]]:
+    """
+    Use doctr lines to create bands based on OCR-detected text lines.
+    
+    Args:
+        img_array: Image array (numpy ndarray)
+        model: Pre-loaded doctr OCR model
+        image_path: Optional path to image file (if None, will save temp file)
+        line_merge_threshold: Maximum vertical gap to merge adjacent lines (pixels)
+    
+    Returns:
+        List of bounding boxes (x1, y1, x2, y2) for each band
+    """
+    # Use existing extract_text_with_coordinates to get line-level boxes
+    if image_path is None:
+        # Create a temp file for the image
+        pil = Image.fromarray(img_array)
+        import tempfile
+        tf = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        pil.save(tf.name)
+        tmp_path = tf.name
+    else:
+        tmp_path = image_path
+    
+    ocr_res = extract_text_with_coordinates(tmp_path, model=model)
+    words = ocr_res['words']
+    
+    # Group words by approximate y-center to form lines
+    lines = {}
+    for w in words:
+        x1, y1, x2, y2 = w['bbox']
+        cy = (y1 + y2) / 2
+        key = int(cy // 10)  # bucket by 10px
+        lines.setdefault(key, []).append(w)
+    
+    # For each line bucket compute bbox
+    bands = []
+    h, w = img_array.shape[:2]
+    
+    for key, items in lines.items():
+        xs = [i['bbox'][0] for i in items] + [i['bbox'][2] for i in items]
+        ys = [i['bbox'][1] for i in items] + [i['bbox'][3] for i in items]
+        x1, y1, x2, y2 = int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
+        
+        # Expand horizontally to full width with margin to capture values at right
+        pad_x = min(40, w // 20)
+        pad_y = min(20, h // 40)
+        x1 = max(0, x1 - pad_x)
+        x2 = min(w, x2 + pad_x)
+        y1 = max(0, y1 - pad_y)
+        y2 = min(h, y2 + pad_y)
+        
+        bands.append((x1, y1, x2, y2))
+    
+    # Sort bands by y-coordinate
+    bands_sorted = sorted(bands, key=lambda b: b[1])
+    
+    # Merge overlapping bands (lines close together)
+    merged = []
+    for b in bands_sorted:
+        if not merged:
+            merged.append(b)
+            continue
+        
+        prev = merged[-1]
+        # Check if bands overlap or are near each other
+        if b[1] <= prev[3] + line_merge_threshold:  # overlap or near
+            # Merge
+            nx1 = min(prev[0], b[0])
+            ny1 = min(prev[1], b[1])
+            nx2 = max(prev[2], b[2])
+            ny2 = max(prev[3], b[3])
+            merged[-1] = (nx1, ny1, nx2, ny2)
+        else:
+            merged.append(b)
+    
+    # Clean up temp file if created
+    if image_path is None:
+        import os
+        try:
+            os.unlink(tmp_path)
+        except:
+            pass
+    
+    return merged
+
+
+def detect_horizontal_sections(image_path: str, 
+                               method: str = "whitespace",
+                               min_section_height: int = 200,
+                               whitespace_threshold: int = 50,
+                               section_height: int = 400,
+                               line_merge_threshold: int = 10) -> List[Tuple[int, int, int, int]]:
+    """
+    Detect horizontal sections in an image based on layout.
+    
+    Args:
+        image_path: Path to the image file
+        method: Detection method - "whitespace", "lines", or "fixed"
+        min_section_height: Minimum height for a valid section (pixels)
+        whitespace_threshold: Threshold for whitespace detection (pixels)
+        section_height: Height for fixed-height method (pixels)
+    
+    Returns:
+        List of bounding boxes (x1, y1, x2, y2) for each horizontal section
+    """
+    # Load image
+    img = Image.open(image_path)
+    img_array = np.array(img)
+    h, w = img_array.shape[:2]
+    
+    sections = []
+    
+    if method == "fixed":
+        # Split into equal-height chunks
+        y = 0
+        while y < h:
+            y2 = min(y + section_height, h)
+            section_h = y2 - y
+            
+            # Always include the section if:
+            # 1. It meets the minimum height requirement, OR
+            # 2. It's the last section (to ensure full image coverage)
+            if section_h >= min_section_height or y2 >= h:
+                sections.append((0, y, w, y2))
+                y = y2
+            else:
+                # If the last section is too small, merge it with the previous section
+                # or include it anyway to ensure full coverage
+                if sections:
+                    # Merge with previous section
+                    prev_x1, prev_y1, prev_x2, prev_y2 = sections[-1]
+                    sections[-1] = (prev_x1, prev_y1, prev_x2, h)  # Extend to end of image
+                else:
+                    # If this is the first (and only) section, include it anyway
+                    sections.append((0, y, w, h))
+                break  # We've covered the full image height
+    
+    elif method == "ocr_lines":
+        # Use OCR to detect text lines and create bands
+        print("Loading doctr OCR model for line detection...")
+        model = ocr_predictor(pretrained=True)
+        print("Model loaded!")
+        
+        # Get bands based on OCR lines
+        bands = split_image_by_ocr_lines(img_array, model, image_path, line_merge_threshold)
+        print(f"Found {len(bands)} bands")
+        # Filter by minimum section height
+        for band in bands:
+            x1, y1, x2, y2 = band
+            section_h = y2 - y1
+            if section_h >= min_section_height:
+                sections.append(band)
+        
+        # If no sections found, use the whole image
+        if not sections:
+            print("Warning: No OCR lines detected. Using full image as single section.")
+            sections.append((0, 0, w, h))
+    
+    else:
+        raise ValueError(f"Unknown method: {method}. Use 'fixed', or 'ocr_lines'")
+    
+    return sections
+
+
+def crop_horizontal_sections(image_path: str, 
+                             sections: List[Tuple[int, int, int, int]],
+                             output_dir: str = "output/sections") -> List[Tuple[str, Tuple[int, int]]]:
+    """
+    Crop each horizontal section and save temporarily.
+    
+    Args:
+        image_path: Path to the original image
+        sections: List of section bounding boxes (x1, y1, x2, y2)
+        output_dir: Directory to save section images
+    
+    Returns:
+        List of tuples (section_path, (offset_x, offset_y)) for coordinate adjustment
+    """
+    import os
+    from pathlib import Path
+    
+    # Create output directory
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    
+    # Load image
+    img = Image.open(image_path)
+    img_array = np.array(img)
+    h, w = img_array.shape[:2]
+    
+    section_paths = []
+    base_name = Path(image_path).stem
+    
+    for i, (x1, y1, x2, y2) in enumerate(sections):
+        # Ensure coordinates are within image bounds
+        x1 = max(0, int(x1))
+        y1 = max(0, int(y1))
+        x2 = min(w, int(x2))
+        y2 = min(h, int(y2))
+        
+        # Crop section
+        section_array = img_array[y1:y2, x1:x2]
+        
+        # Save section
+        section_path = os.path.join(output_dir, f"{base_name}_section_{i}.png")
+        Image.fromarray(section_array).save(section_path)
+        
+        # Store path and offset
+        section_paths.append((section_path, (x1, y1)))
+    
+    return section_paths
+
+
+def adjust_section_coordinates(bbox: Tuple[float, float, float, float],
+                               section_offset: Tuple[int, int]) -> Tuple[float, float, float, float]:
+    """
+    Convert bbox coordinates from section space to original image space.
+    
+    Args:
+        bbox: Bounding box in section coordinates (x1, y1, x2, y2)
+        section_offset: (offset_x, offset_y) from the section crop operation
+    
+    Returns:
+        Adjusted bounding box in original image coordinates
+    """
+    x1, y1, x2, y2 = bbox
+    offset_x, offset_y = section_offset
+    
+    return (x1 + offset_x, y1 + offset_y, x2 + offset_x, y2 + offset_y)
+
+
+def expand_bbox_for_values(bbox: Tuple[float, float, float, float], 
+                          ocr_result: Dict,
+                          max_rightward: int = 600,
+                          max_downward: int = 150,
+                          same_row_tolerance: int = 30,
+                          max_value_distance: int = 800,
+                          image_size: Optional[Tuple[int, int]] = None) -> Tuple[float, float, float, float]:
+    """
+    Expand bounding box to include associated values (text to the right and below).
+    
+    This function implements smart expansion to capture label-value pairs:
+    - Looks for text to the right of the label (same row)
+    - Looks for text below the label (adjacent rows)
+    - Stops at next label or document boundaries
+    
+    Args:
+        bbox: Original bounding box (x1, y1, x2, y2)
+        ocr_result: OCR result dictionary with 'words' list
+        max_rightward: Maximum pixels to expand rightward (default: 600)
+        max_downward: Maximum pixels to expand downward (default: 150)
+        same_row_tolerance: Vertical tolerance for same-row detection (default: 30px)
+        max_value_distance: Maximum horizontal distance to search for values (default: 800px)
+        image_size: Optional (width, height) tuple to respect image boundaries
+    
+    Returns:
+        Expanded bounding box (x1, y1, x2, y2)
+    """
+    x1, y1, x2, y2 = bbox
+    words = ocr_result['words']
+    
+    # Get image boundaries if provided
+    img_width, img_height = image_size if image_size else (None, None)
+    
+    # Calculate label center and dimensions
+    label_center_y = (y1 + y2) / 2
+    label_right = x2
+    label_bottom = y2
+    label_height = y2 - y1
+    
+    # Find text to the right (same row) and below (adjacent rows)
+    value_bboxes = []
+    
+    for word in words:
+        word_bbox = word['bbox']
+        wx1, wy1, wx2, wy2 = word_bbox
+        word_center_y = (wy1 + wy2) / 2
+        word_left = wx1
+        word_top = wy1
+        
+        # Check if word is to the right of the label (same row)
+        # Same row: vertical center within tolerance
+        vertical_alignment = abs(word_center_y - label_center_y) < same_row_tolerance
+        is_to_right = word_left > label_right
+        horizontal_distance = word_left - label_right
+        
+        # For same-row values, use max_value_distance as a guide but be more lenient
+        # to capture all related content on the same row
+        if vertical_alignment and is_to_right:
+            # Allow larger distances for same-row values (up to max_value_distance * 1.5)
+            if horizontal_distance < max_value_distance * 1.5:
+                value_bboxes.append(word_bbox)
+        
+        # Check if word is below the label (adjacent rows)
+        # Below: starts below label bottom, horizontally aligned
+        is_below = word_top > label_bottom
+        horizontal_overlap = not (wx2 < x1 or wx1 > x2)  # Overlaps horizontally
+        vertical_distance = word_top - label_bottom
+        
+        # For values below, be more lenient to capture multi-line content
+        if is_below and horizontal_overlap:
+            # Allow larger vertical distances (up to max_downward * 2) to capture full content
+            if vertical_distance < max_downward * 2:
+                value_bboxes.append(word_bbox)
+        
+        # Also check for text slightly to the right and below (diagonal)
+        if (is_below and is_to_right):
+            # More lenient diagonal matching
+            if (vertical_distance < max_downward * 2 and 
+                horizontal_distance < max_value_distance * 1.5 and
+                abs(word_center_y - (label_center_y + vertical_distance/2)) < same_row_tolerance * 3):
+                value_bboxes.append(word_bbox)
+    
+    # If we found value text, expand bbox to include it
+    if value_bboxes:
+        # Merge all value bboxes with original bbox
+        all_bboxes = [bbox] + value_bboxes
+        expanded_x1, expanded_y1, expanded_x2, expanded_y2 = _merge_bboxes(all_bboxes)
+        
+        # If we found actual values, include them fully - don't cut them off with limits
+        # Only respect image boundaries to prevent out-of-bounds errors
+        if img_width is not None:
+            expanded_x2 = min(expanded_x2, img_width)
+        if img_height is not None:
+            expanded_y2 = min(expanded_y2, img_height)
+        
+        return (expanded_x1, expanded_y1, expanded_x2, expanded_y2)
+    
+    # If no values found, apply default expansion
+    # Expand rightward by default (common for label-value pairs)
+    expanded_x2 = x2 + min(max_rightward, 400)  # Default 400px rightward
+    expanded_y2 = y2 + min(max_downward, 50)    # Default 50px downward
+    
+    # Respect image boundaries if provided
+    if img_width is not None:
+        expanded_x2 = min(expanded_x2, img_width)
+    if img_height is not None:
+        expanded_y2 = min(expanded_y2, img_height)
+    
+    return (x1, y1, expanded_x2, expanded_y2)
+
+
 def crop_image_area(image_path: str, bbox: Tuple[float, float, float, float], 
                    padding: int = 20) -> Tuple[np.ndarray, Dict]:
     """
@@ -784,110 +1407,425 @@ def crop_image_area(image_path: str, bbox: Tuple[float, float, float, float],
     return cropped, metadata
 
 
-def main():
-    """Main function to demonstrate the cropping workflow."""
-    import argparse
+def process_with_sections(image_path: str, prompt: str, args, is_multi_term: bool) -> Tuple[List[Dict], Dict, List[Dict]]:
+    """
+    Process image with horizontal section splitting.
     
-    parser = argparse.ArgumentParser(description="Crop document areas using doctr OCR")
-    parser.add_argument("image_path", type=str, help="Path to the image file")
-    parser.add_argument("prompt", type=str, nargs='?', default=None,
-                       help="Text to search for in the document (optional if --show-ocr is used)")
-    parser.add_argument("--output", "-o", type=str, default=None, help="Output path for cropped image")
-    parser.add_argument("--padding", "-p", type=int, default=30, help="Padding around the cropped area (pixels)")
-    parser.add_argument("--match-mode", type=str, default="contains", choices=["exact", "contains"],
-                       help="Text matching mode: 'exact' for exact matches, 'contains' for substring matches")
-    parser.add_argument("--group-distance", type=float, default=250.0,
-                       help="Maximum distance for grouping matches (pixels)")
-    parser.add_argument("--group-horizontal-gap", type=float, default=400.0,
-                       help="Maximum horizontal gap for items in same row (pixels)")
-    parser.add_argument("--group-vertical-gap", type=float, default=60.0,
-                       help="Maximum vertical gap for items in same column (pixels)")
-    parser.add_argument("--show", action="store_true", help="Display the results")
-    parser.add_argument("--show-ocr", action="store_true", 
-                       help="Display all OCR results with bounding boxes on the image")
-    parser.add_argument("--save-ocr", type=str, default=None,
-                       help="Save OCR visualization to file")
+    Returns:
+        Tuple of (all_matches, timing_info, section_info)
+    """
+    timing_info = {
+        'section_time': 0,
+        'crop_sections_time': 0,
+        'ocr_time_total': 0,
+        'match_time_total': 0
+    }
+    all_matches = []
+    section_info = []
     
-    args = parser.parse_args()
+    # STEP 1: Detect horizontal sections
+    print(f"\n{'='*60}")
+    print("STEP 1: DETECTING HORIZONTAL SECTIONS")
+    print(f"{'='*60}")
+    print(f"Processing image: {image_path}")
+    print(f"Split method: {args.split_method}")
     
-    # Extract text with coordinates
-    print(f"Processing image: {args.image_path}")
+    section_start = time.time()
+    sections = detect_horizontal_sections(
+        image_path,
+        method=args.split_method,
+        min_section_height=args.min_section_height,
+        whitespace_threshold=args.whitespace_threshold,
+        section_height=args.section_height,
+        line_merge_threshold=args.line_merge_threshold
+    )
+    timing_info['section_time'] = time.time() - section_start
+    
+    print(f"Detected {len(sections)} horizontal section(s)")
+    for i, (x1, y1, x2, y2) in enumerate(sections):
+        print(f"  Section {i+1}: ({x1}, {y1}) to ({x2}, {y2}) - Height: {y2-y1}px")
+    print(f"Section detection time: {timing_info['section_time']:.2f}s")
+    
+    # STEP 2: Crop sections
+    print(f"\n{'='*60}")
+    print("STEP 2: CROPPING HORIZONTAL SECTIONS")
+    print(f"{'='*60}")
+    
+    crop_sections_start = time.time()
+    section_paths = crop_horizontal_sections(image_path, sections)
+    timing_info['crop_sections_time'] = time.time() - crop_sections_start
+    
+    print(f"Cropped {len(section_paths)} section(s)")
+    print(f"Section cropping time: {timing_info['crop_sections_time']:.2f}s")
+    
+    # STEP 3: OCR each section
+    print(f"\n{'='*60}")
+    print("STEP 3: OCR ON HORIZONTAL SECTIONS")
+    print(f"{'='*60}")
+    
+    print("Loading doctr OCR model...")
+    model = ocr_predictor(pretrained=True)
+    print("Model loaded!")
+    
+    ocr_results_by_section = []
+    for i, (section_path, offset) in enumerate(section_paths):
+        print(f"\nOCR on section {i+1}/{len(section_paths)}...")
+        ocr_start = time.time()
+        ocr_result = extract_text_with_coordinates(section_path, model=model)
+        ocr_time = time.time() - ocr_start
+        timing_info['ocr_time_total'] += ocr_time
+        
+        print(f"  Extracted {len(ocr_result['words'])} words")
+        print(f"  OCR time: {ocr_time:.2f}s")
+        
+        ocr_results_by_section.append({
+            'ocr_result': ocr_result,
+            'offset': offset,
+            'section_index': i,
+            'section_path': section_path
+        })
+    
+    # STEP 4: Match text in sections
+    if prompt:
+        print(f"\n{'='*60}")
+        print("STEP 4: MATCHING TEXT IN SECTIONS")
+        print(f"{'='*60}")
+        print(f"Searching for: '{prompt}'")
+        if is_multi_term:
+            print("(Multi-term search: will group nearby matches)")
+        
+        for i, section_data in enumerate(ocr_results_by_section):
+            ocr_result = section_data['ocr_result']
+            offset = section_data['offset']
+            
+            print(f"\nMatching in section {i+1}/{len(ocr_results_by_section)}...")
+            match_start = time.time()
+            
+            # Use semantic scoring if enabled
+            if hasattr(args, 'use_semantic') and args.use_semantic:
+                section_matches = find_matching_areas_with_semantic(
+                    ocr_result, prompt, args.match_mode, 
+                    multi_term=is_multi_term,
+                    use_semantic=True,
+                    text_weight=args.text_weight,
+                    semantic_weight=args.semantic_weight
+                )
+            else:
+                section_matches = find_matching_areas(
+                    ocr_result, prompt, args.match_mode, multi_term=is_multi_term
+                )
+            
+            match_time = time.time() - match_start
+            timing_info['match_time_total'] += match_time
+            
+            if section_matches:
+                print(f"  Found {len(section_matches)} match(es) in section {i+1}")
+                for match in section_matches:
+                    _adjust_match_coordinates(match, offset)
+                    match['section_index'] = i
+                    all_matches.append(match)
+            else:
+                print(f"  No matches found in section {i+1}")
+    
+    # Store section info for visualization
+    section_info = [{
+        'bbox': section,
+        'path': path,
+        'offset': offset
+    } for section, (path, offset) in zip(sections, section_paths)]
+    
+    return all_matches, timing_info, section_info
+
+
+def process_without_sections(image_path: str, prompt: str, args, is_multi_term: bool) -> Tuple[List[Dict], Dict, Optional[Dict]]:
+    """
+    Process image without section splitting (full image OCR).
+    
+    Returns:
+        Tuple of (all_matches, timing_info, ocr_result)
+    """
+    timing_info = {
+        'ocr_time_total': 0,
+        'match_time_total': 0
+    }
+    
+    print(f"Processing image: {image_path}")
+    print("(Horizontal splitting disabled)")
     ocr_start = time.time()
-    ocr_result = extract_text_with_coordinates(args.image_path)
-    ocr_time = time.time() - ocr_start
+    ocr_result = extract_text_with_coordinates(image_path)
+    timing_info['ocr_time_total'] = time.time() - ocr_start
     
     print(f"\nExtracted {len(ocr_result['words'])} words")
     print(f"Extracted {len(ocr_result['characters'])} characters")
     print(f"\nFull text preview:\n{ocr_result['full_text'][:500]}...")
     
-    # Display OCR results if requested
-    if args.show_ocr or args.save_ocr:
-        print("\n" + "="*60)
-        print("DISPLAYING OCR RESULTS")
-        print("="*60)
-        visualize_ocr_results(args.image_path, ocr_result, save_path=args.save_ocr)
+    all_matches = []
+    if prompt:
+        print(f"\nSearching for: '{prompt}'")
+        if is_multi_term:
+            print("(Multi-term search: will group nearby matches)")
         
-        # If only showing OCR (no prompt), exit here
-        if not args.prompt:
-            print("\nNo search prompt provided. Use --show-ocr to view OCR results only.")
-            return
+        match_start = time.time()
+        
+        # Use semantic scoring if enabled
+        if hasattr(args, 'use_semantic') and args.use_semantic:
+            all_matches = find_matching_areas_with_semantic(
+                ocr_result, prompt, args.match_mode,
+                multi_term=is_multi_term,
+                use_semantic=True,
+                text_weight=args.text_weight,
+                semantic_weight=args.semantic_weight
+            )
+        else:
+            all_matches = find_matching_areas(ocr_result, prompt, args.match_mode, multi_term=is_multi_term)
+        
+        timing_info['match_time_total'] = time.time() - match_start
     
-    # Check if multi-term search (comma-separated)
-    if not args.prompt:
-        print("\nError: No search prompt provided. Please provide a prompt to search for.")
-        return
+    return all_matches, timing_info, ocr_result
+
+
+def group_and_select_matches(all_matches: List[Dict], args, is_multi_term: bool) -> List[Dict]:
+    """Group matches and select the best one."""
+    if not all_matches:
+        return []
     
-    is_multi_term = ',' in args.prompt
+    print(f"\n{'='*60}")
+    print("STEP 5: GROUPING MATCHES ACROSS SECTIONS")
+    print(f"{'='*60}")
+    print(f"Total matches found: {len(all_matches)}")
     
-    # Find matching areas
-    print(f"\nSearching for: '{args.prompt}'")
-    if is_multi_term:
-        print("(Multi-term search: will group nearby matches)")
-    
-    match_start = time.time()
-    matches = find_matching_areas(ocr_result, args.prompt, args.match_mode, multi_term=is_multi_term)
-    match_time = time.time() - match_start
-    
-    # If multi-term and we have matches, re-group with custom parameters if provided
-    if is_multi_term and matches and (args.group_distance != 250.0 or 
-                                      args.group_horizontal_gap != 400.0 or 
-                                      args.group_vertical_gap != 60.0):
-        # Extract all individual matches from groups
+    # Group matches if needed
+    if is_multi_term and all_matches and (args.group_distance != DEFAULT_GROUP_DISTANCE or 
+                                          args.group_horizontal_gap != DEFAULT_GROUP_HORIZONTAL_GAP or 
+                                          args.group_vertical_gap != DEFAULT_GROUP_VERTICAL_GAP):
         all_individual_matches = []
-        for group in matches:
-            if 'matches' in group:
-                all_individual_matches.extend(group['matches'])
+        for match in all_matches:
+            if 'matches' in match:
+                all_individual_matches.extend(match['matches'])
             else:
-                all_individual_matches.append(group)
+                all_individual_matches.append(match)
         
-        # Re-group with custom parameters
         matches = group_nearby_matches(all_individual_matches, 
                                      max_distance=args.group_distance,
                                      max_horizontal_gap=args.group_horizontal_gap,
                                      max_vertical_gap=args.group_vertical_gap,
-                                     min_score=15.0)  # Filter low-quality matches
+                                     min_score=DEFAULT_MIN_SCORE)
+        # Recalculate relevance for matches that don't have it or have zero relevance
+        for match in matches:
+            if 'relevance' not in match or match.get('relevance', 0) == 0:
+                _recalculate_relevance([match])
+    else:
+        if all_matches and 'matches' not in all_matches[0]:
+            matches = group_nearby_matches(all_matches,
+                                         max_distance=args.group_distance,
+                                         max_horizontal_gap=args.group_horizontal_gap,
+                                         max_vertical_gap=args.group_vertical_gap,
+                                         min_score=DEFAULT_MIN_SCORE)
+            # Recalculate relevance for matches that don't have it or have zero relevance
+            for match in matches:
+                if 'relevance' not in match or match.get('relevance', 0) == 0:
+                    _recalculate_relevance([match])
+        else:
+            matches = all_matches
+            # Recalculate relevance for matches that don't have it or have zero relevance
+            for match in matches:
+                if 'relevance' not in match or match.get('relevance', 0) == 0:
+                    if 'matches' in match:
+                        _recalculate_relevance([match])
+                    else:
+                        match['relevance'] = match.get('score', 0)
     
-    if not matches:
-        print(f"No matches found for '{args.prompt}'")
-        return
+    print(f"After grouping: {len(matches)} match group(s)")
+    matches.sort(key=lambda x: (x.get('relevance', x.get('score', 0)), x.get('score', 0)), reverse=True)
     
-    print(f"Found {len(matches)} match(es)")
+    return matches
+
+
+def expand_and_crop(image_path: str, match: Dict, args, ocr_result_for_expansion: Dict) -> Tuple[np.ndarray, Dict, float]:
+    """
+    Expand bbox for values and crop the image.
     
-    # Show top matches
+    Returns:
+        Tuple of (cropped_image, metadata, crop_time)
+    """
+    print(f"\n{'='*60}")
+    print("STEP 7: EXPANDING BBOX FOR VALUES")
+    print(f"{'='*60}")
+    
+    original_bbox = match['bbox']
+    image_size = ocr_result_for_expansion.get('image_size', (None, None))
+    
+    expanded_bbox = expand_bbox_for_values(
+        original_bbox, ocr_result_for_expansion, 
+        max_rightward=DEFAULT_MAX_RIGHTWARD,
+        max_downward=DEFAULT_MAX_DOWNWARD,
+        same_row_tolerance=DEFAULT_SAME_ROW_TOLERANCE,
+        max_value_distance=DEFAULT_MAX_VALUE_DISTANCE,
+        image_size=image_size
+    )
+    
+    # Validate expanded bbox
+    if expanded_bbox != original_bbox:
+        expansion_x = expanded_bbox[2] - original_bbox[2]
+        expansion_y = expanded_bbox[3] - original_bbox[3]
+        
+        x1, y1, x2, y2 = expanded_bbox
+        if x2 <= x1 or y2 <= y1:
+            print(f"  Warning: Invalid expanded bbox detected: {expanded_bbox}")
+            print(f"  Using original bbox instead")
+            expanded_bbox = original_bbox
+        else:
+            print(f"  Expanded: +{expansion_x:.0f}px right, +{expansion_y:.0f}px down")
+            print(f"  Expanded bbox: {expanded_bbox}")
+    else:
+        print(f"  No additional values found, using original bbox")
+    
+    print("\nCropping image...")
+    crop_start = time.time()
+    cropped, metadata = crop_image_area(image_path, expanded_bbox, padding=args.padding)
+    metadata['original_match_bbox'] = original_bbox
+    metadata['expanded_bbox'] = expanded_bbox
+    crop_time = time.time() - crop_start
+    
+    print(f"Cropped area: {metadata['cropped_bbox']}")
+    
+    return cropped, metadata, crop_time
+
+
+def display_results(image_path: str, match: Dict, expanded_bbox: Tuple, original_bbox: Tuple,
+                   cropped: np.ndarray, section_info: List[Dict], args, timing_info: Dict):
+    """Display visualization of results."""
+    fig, axes = plt.subplots(1, 2, figsize=(20, 10))
+    
+    original_img = Image.open(image_path)
+    axes[0].imshow(original_img)
+    title = f"Search: '{args.prompt[:50]}{'...' if len(args.prompt) > 50 else ''}'"
+    axes[0].set_title(title, fontsize=12)
+    
+    from matplotlib.patches import Rectangle
+    
+    # Draw expanded bbox (crop area)
+    ex1, ey1, ex2, ey2 = expanded_bbox
+    expanded_rect = Rectangle((ex1, ey1), ex2-ex1, ey2-ey1, linewidth=3, 
+                             edgecolor='green', facecolor='none', 
+                             label='Crop area (with values)', linestyle='-', alpha=0.8)
+    axes[0].add_patch(expanded_rect)
+    
+    # Draw original match bbox (label)
+    x1, y1, x2, y2 = original_bbox
+    original_rect = Rectangle((x1, y1), x2-x1, y2-y1, linewidth=2, 
+                             edgecolor='red', facecolor='none', 
+                             label='Label match', linestyle='--', alpha=0.7)
+    axes[0].add_patch(original_rect)
+    
+    # Draw section boundaries if available
+    if not args.no_split and section_info:
+        for i, section_data in enumerate(section_info):
+            sx1, sy1, sx2, sy2 = section_data['bbox']
+            section_rect = Rectangle((sx1, sy1), sx2-sx1, sy2-sy1,
+                                    linewidth=1, edgecolor='blue', 
+                                    facecolor='none', linestyle=':', alpha=0.4,
+                                    label='Section' if i == 0 else '')
+            axes[0].add_patch(section_rect)
+    
+    # Draw individual matches if grouped
+    if match.get('match_count', 1) > 1 and 'matches' in match:
+        for sub_match in match['matches']:
+            sx1, sy1, sx2, sy2 = sub_match['bbox']
+            sub_rect = Rectangle((sx1, sy1), sx2-sx1, sy2-sy1,
+                                linewidth=1, edgecolor='orange', 
+                                facecolor='none', linestyle=':', alpha=0.5)
+            axes[0].add_patch(sub_rect)
+    
+    axes[0].legend(loc='upper right')
+    axes[0].axis('off')
+    
+    # Cropped image
+    axes[1].imshow(cropped)
+    match_count = match.get('match_count', 1)
+    crop_title = f"Cropped Result\n"
+    if match_count > 1:
+        crop_title += f"{match_count} items grouped"
+    else:
+        crop_title += f"Match: '{match['text'][:40]}{'...' if len(match['text']) > 40 else ''}'"
+    
+    total_time = timing_info['ocr_time_total'] + timing_info['match_time_total'] + timing_info.get('crop_time', 0)
+    if not args.no_split:
+        total_time += timing_info.get('section_time', 0) + timing_info.get('crop_sections_time', 0)
+    
+    crop_title += f"\nRelevance: {match.get('relevance', match.get('score', 0)):.1f}"
+    crop_title += f"\nTotal: {total_time:.2f}s (OCR: {timing_info['ocr_time_total']:.2f}s, Match: {timing_info['match_time_total']:.2f}s, Crop: {timing_info.get('crop_time', 0):.2f}s)"
+    axes[1].set_title(crop_title, fontsize=10)
+    axes[1].axis('off')
+    
+    plt.tight_layout()
+    plt.show()
+
+
+def save_cropped_image(cropped: np.ndarray, output_path: Optional[str], prompt: str) -> Path:
+    """Save cropped image to file."""
+    if output_path:
+        output = Path(output_path)
+    else:
+        clean_prompt = "".join(c for c in prompt if c.isalnum() or c in (' ', '-', '_')).rstrip()
+        clean_prompt = clean_prompt.replace(' ', '_')[:50]
+        auto_filename = f"cropped_{clean_prompt}.png"
+        output = Path("output") / auto_filename
+    
+    output.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(cropped).save(output)
+    return output
+
+
+def print_summary(match: Dict, args, metadata: Dict, timing_info: Dict):
+    """Print processing summary."""
+    print(f"\n{'='*60}")
+    print("RESULTS SUMMARY")
+    print(f"{'='*60}")
+    print(f"Search prompt: '{args.prompt}'")
+    print(f"Match type: {match.get('type', 'unknown')}")
+    match_count = match.get('match_count', 1)
+    if match_count > 1:
+        print(f"Items grouped: {match_count}")
+    print(f"Relevance score: {match.get('relevance', match.get('score', 0)):.1f}")
+    print(f"Bounding box: {match['bbox']}")
+    print(f"Cropped area: {metadata['cropped_bbox']}")
+    print(f"\nProcessing Times:")
+    if not args.no_split:
+        print(f"  Section detection: {timing_info.get('section_time', 0):.2f}s")
+        print(f"  Section cropping: {timing_info.get('crop_sections_time', 0):.2f}s")
+    print(f"  OCR: {timing_info['ocr_time_total']:.2f}s")
+    print(f"  Matching: {timing_info['match_time_total']:.2f}s")
+    print(f"  Final cropping: {timing_info.get('crop_time', 0):.2f}s")
+    total_time = timing_info['ocr_time_total'] + timing_info['match_time_total'] + timing_info.get('crop_time', 0)
+    if not args.no_split:
+        total_time += timing_info.get('section_time', 0) + timing_info.get('crop_sections_time', 0)
+    print(f"  Total: {total_time:.2f}s")
+    print(f"{'='*60}")
+
+
+def print_top_matches(matches: List[Dict], args):
+    """Print top matches information."""
+    print(f"\n{'='*60}")
+    print("STEP 6: SELECTING BEST MATCH")
+    print(f"{'='*60}")
+    
     print("\nTop matches:")
     for i, m in enumerate(matches[:5], 1):
         match_type = m.get('type', 'unknown')
         score = m.get('score', 0)
         relevance = m.get('relevance', score)
         match_count = m.get('match_count', 1)
+        section_idx = m.get('section_index')
+        no_split = getattr(args, 'no_split', False)
+        section_str = f"Section: {section_idx+1}" if section_idx is not None and not no_split else ""
         if match_count > 1:
-            print(f"  {i}. [{match_type}] Relevance: {relevance:.1f} (Score: {score}, {match_count} matches)")
+            print(f"  {i}. [{match_type}] Relevance: {relevance:.1f} (Score: {score}, {match_count} matches{', ' + section_str if section_str else ''})")
             print(f"      Text: '{m['text'][:120]}...'")
             print(f"      BBox: {m['bbox']}")
         else:
-            print(f"  {i}. [{match_type}] Score: {score} - '{m['text']}' at {m['bbox']}")
+            print(f"  {i}. [{match_type}] Score: {score} - '{m['text']}' at {m['bbox']}{' (' + section_str + ')' if section_str else ''}")
     
-    # Use the first match (best match, already sorted by score)
     match = matches[0]
     match_count = match.get('match_count', 1)
     if match_count > 1:
@@ -896,102 +1834,129 @@ def main():
     else:
         print(f"\nUsing best match: '{match['text']}' (type: {match.get('type', 'unknown')}, score: {match.get('score', 0)})")
     print(f"Bounding box: {match['bbox']}")
+
+def parse_arguments():
+    """Parse command-line arguments."""
+    import argparse
     
-    # Crop the image
-    print("\nCropping image...")
-    crop_start = time.time()
-    cropped, metadata = crop_image_area(
-        args.image_path,
-        match['bbox'],
-        padding=args.padding
-    )
-    crop_time = time.time() - crop_start
+    parser = argparse.ArgumentParser(description="Crop document areas using doctr OCR")
+    parser.add_argument("image_path", type=str, help="Path to the image file")
+    parser.add_argument("prompt", type=str, nargs='?', default=None,
+                       help="Text to search for in the document (optional if --show-ocr is used)")
+    parser.add_argument("--output", "-o", type=str, default=None, help="Output path for cropped image")
+    parser.add_argument("--padding", "-p", type=int, default=DEFAULT_PADDING, 
+                       help=f"Padding around the cropped area (pixels, default: {DEFAULT_PADDING})")
+    parser.add_argument("--match-mode", type=str, default="contains", choices=["exact", "contains"],
+                       help="Text matching mode: 'exact' for exact matches, 'contains' for substring matches")
+    parser.add_argument("--group-distance", type=float, default=DEFAULT_GROUP_DISTANCE,
+                       help=f"Maximum distance for grouping matches (pixels, default: {DEFAULT_GROUP_DISTANCE})")
+    parser.add_argument("--group-horizontal-gap", type=float, default=DEFAULT_GROUP_HORIZONTAL_GAP,
+                       help=f"Maximum horizontal gap for items in same row (pixels, default: {DEFAULT_GROUP_HORIZONTAL_GAP})")
+    parser.add_argument("--group-vertical-gap", type=float, default=DEFAULT_GROUP_VERTICAL_GAP,
+                       help=f"Maximum vertical gap for items in same column (pixels, default: {DEFAULT_GROUP_VERTICAL_GAP})")
+    parser.add_argument("--show", action="store_true", help="Display the results")
+    parser.add_argument("--show-ocr", action="store_true", 
+                       help="Display all OCR results with bounding boxes on the image")
+    parser.add_argument("--save-ocr", type=str, default=None,
+                       help="Save OCR visualization to file")
+    parser.add_argument("--split-method", type=str, default="whitespace",
+                       choices=["fixed", "ocr_lines"],
+                       help="Method for horizontal splitting: 'fixed' (equal-height chunks), 'ocr_lines' (OCR-based line detection)")
+    parser.add_argument("--section-height", type=int, default=DEFAULT_SECTION_HEIGHT,
+                       help=f"Height for fixed-height splitting method (pixels, default: {DEFAULT_SECTION_HEIGHT})")
+    parser.add_argument("--min-section-height", type=int, default=DEFAULT_MIN_SECTION_HEIGHT,
+                       help=f"Minimum height for a valid section (pixels, default: {DEFAULT_MIN_SECTION_HEIGHT})")
+    parser.add_argument("--whitespace-threshold", type=int, default=DEFAULT_WHITESPACE_THRESHOLD,
+                       help=f"Threshold for whitespace detection (pixels, default: {DEFAULT_WHITESPACE_THRESHOLD})")
+    parser.add_argument("--line-merge-threshold", type=int, default=DEFAULT_LINE_MERGE_THRESHOLD,
+                       help=f"Threshold for merging adjacent OCR lines in ocr_lines method (pixels, default: {DEFAULT_LINE_MERGE_THRESHOLD})")
+    parser.add_argument("--no-split", action="store_true",
+                       help="Disable horizontal splitting and use original full-image OCR")
+    parser.add_argument("--use-semantic", action="store_true",
+                       help="Enable semantic similarity scoring using sentence-transformers (requires sentence-transformers library)")
+    parser.add_argument("--text-weight", type=float, default=DEFAULT_TEXT_WEIGHT,
+                       help=f"Weight for text matching score when using semantic scoring (0-1, default: {DEFAULT_TEXT_WEIGHT})")
+    parser.add_argument("--semantic-weight", type=float, default=DEFAULT_SEMANTIC_WEIGHT,
+                       help=f"Weight for semantic similarity when using semantic scoring (0-1, default: {DEFAULT_SEMANTIC_WEIGHT})")
     
-    print(f"Cropped area: {metadata['cropped_bbox']}")
+    return parser.parse_args()
+
+
+def main():
+    """Main function to demonstrate the cropping workflow."""
+    import argparse
     
-    # Print processing times and search info
-    print(f"\n{'='*60}")
-    print("RESULTS SUMMARY")
-    print(f"{'='*60}")
-    print(f"Search prompt: '{args.prompt}'")
-    print(f"Match type: {match.get('type', 'unknown')}")
-    if match_count > 1:
-        print(f"Items grouped: {match_count}")
-    print(f"Relevance score: {match.get('relevance', match.get('score', 0)):.1f}")
-    print(f"Bounding box: {match['bbox']}")
-    print(f"Cropped area: {metadata['cropped_bbox']}")
-    print(f"\nProcessing Times:")
-    print(f"  OCR: {ocr_time:.2f}s")
-    print(f"  Matching: {match_time:.2f}s")
-    print(f"  Cropping: {crop_time:.2f}s")
-    print(f"  Total: {ocr_time + match_time + crop_time:.2f}s")
-    print(f"{'='*60}")
+    args = parse_arguments()
     
-    # Save or display
-    if args.output:
-        output_path = Path(args.output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(cropped).save(output_path)
-        print(f"\nSaved cropped image to: {output_path}")
+    # Validate arguments
+    if not args.prompt and not args.show_ocr:
+        print("\nError: No search prompt provided. Please provide a prompt to search for.")
+        return
+    
+    is_multi_term = ',' in args.prompt if args.prompt else False
+    
+    # Process image (with or without sections)
+    if not args.no_split:
+        all_matches, timing_info, section_info = process_with_sections(
+            args.image_path, args.prompt, args, is_multi_term
+        )
+        ocr_result = None
     else:
-        # Auto-generate filename with prompt if no output specified
-        # Clean prompt for filename (remove special characters)
-        clean_prompt = "".join(c for c in args.prompt if c.isalnum() or c in (' ', '-', '_')).rstrip()
-        clean_prompt = clean_prompt.replace(' ', '_')[:50]  # Limit length
-        auto_filename = f"cropped_{clean_prompt}.png"
-        output_path = Path("output") / auto_filename
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(cropped).save(output_path)
-        print(f"\nAuto-saved cropped image to: {output_path}")
+        all_matches, timing_info, ocr_result = process_without_sections(
+            args.image_path, args.prompt, args, is_multi_term
+        )
+        section_info = []
     
-    if args.show or not args.output:
-        # Display results
-        fig, axes = plt.subplots(1, 2, figsize=(20, 10))
-        
-        # Original image with highlighted area
-        original_img = Image.open(args.image_path)
-        axes[0].imshow(original_img)
-        # Include prompt in title
-        title = f"Search: '{args.prompt[:50]}{'...' if len(args.prompt) > 50 else ''}'"
-        axes[0].set_title(title, fontsize=12)
-        
-        # Draw bounding box
-        x1, y1, x2, y2 = match['bbox']
-        from matplotlib.patches import Rectangle
-        rect = Rectangle((x1, y1), x2-x1, y2-y1, linewidth=3, 
-                        edgecolor='red', facecolor='none', label='Selected region')
-        axes[0].add_patch(rect)
-        
-        # If grouped match, also show individual matches
-        if match.get('match_count', 1) > 1 and 'matches' in match:
-            for i, sub_match in enumerate(match['matches']):
-                sx1, sy1, sx2, sy2 = sub_match['bbox']
-                sub_rect = Rectangle((sx1, sy1), sx2-sx1, sy2-sy1,
-                                    linewidth=1, edgecolor='orange', 
-                                    facecolor='none', linestyle='--', alpha=0.7)
-                axes[0].add_patch(sub_rect)
-        
-        axes[0].legend(loc='upper right')
-        
-        axes[0].axis('off')
-        
-        # Cropped image
-        axes[1].imshow(cropped)
-        crop_title = f"Cropped Result\n"
-        if match_count > 1:
-            crop_title += f"{match_count} items grouped"
+    # Handle OCR visualization
+    if args.show_ocr or args.save_ocr:
+        print("\n" + "="*60)
+        print("DISPLAYING OCR RESULTS")
+        print("="*60)
+        if args.no_split and ocr_result:
+            visualize_ocr_results(args.image_path, ocr_result, save_path=args.save_ocr)
         else:
-            crop_title += f"Match: '{match['text'][:40]}{'...' if len(match['text']) > 40 else ''}'"
+            print("Performing OCR on full image for visualization...")
+            full_ocr = extract_text_with_coordinates(args.image_path)
+            visualize_ocr_results(args.image_path, full_ocr, save_path=args.save_ocr)
         
-        # Add processing times and relevance info
-        total_time = ocr_time + match_time + crop_time
-        crop_title += f"\nRelevance: {match.get('relevance', match.get('score', 0)):.1f}"
-        crop_title += f"\nTotal: {total_time:.2f}s (OCR: {ocr_time:.2f}s, Match: {match_time:.2f}s, Crop: {crop_time:.2f}s)"
-        axes[1].set_title(crop_title, fontsize=10)
-        axes[1].axis('off')
-        
-        plt.tight_layout()
-        plt.show()
+        if not args.prompt:
+            print("\nNo search prompt provided. Use --show-ocr to view OCR results only.")
+            return
+    
+    if not args.prompt:
+        return
+    
+    # Group and select best match
+    matches = group_and_select_matches(all_matches, args, is_multi_term)
+    if not matches:
+        print(f"\nNo matches found for '{args.prompt}'")
+        return
+    
+    print_top_matches(matches, args)
+    match = matches[0]
+    
+    # Get OCR result for expansion (always use full image)
+    ocr_result_for_expansion = _get_ocr_result_for_expansion(args, ocr_result, args.image_path)
+    
+    # Expand bbox and crop
+    cropped, metadata, crop_time = expand_and_crop(
+        args.image_path, match, args, ocr_result_for_expansion
+    )
+    timing_info['crop_time'] = crop_time
+    
+    # Print summary
+    print_summary(match, args, metadata, timing_info)
+    
+    # Save cropped image
+    output_path = save_cropped_image(cropped, args.output, args.prompt)
+    print(f"\nSaved cropped image to: {output_path}")
+    
+    # Display results if requested
+    if args.show or not args.output:
+        display_results(
+            args.image_path, match, metadata['expanded_bbox'], 
+            metadata['original_match_bbox'], cropped, section_info, args, timing_info
+        )
 
 
 if __name__ == "__main__":
