@@ -51,7 +51,7 @@ DEFAULT_MAX_VALUE_DISTANCE = 1200
 # Semantic similarity parameters
 DEFAULT_TEXT_WEIGHT = 0.5
 DEFAULT_SEMANTIC_WEIGHT = 0.5
-DEFAULT_EMBEDDING_MODEL = 'sentence-transformers/all-MiniLM-L6-v2'
+DEFAULT_EMBEDDING_MODEL = 'sentence-transformers/all-MiniLM-L6-v2' #try bert model like bert-base-uncased, bert-base-uncased-finetuned-sst-2-english, bert-base-uncased-finetuned-sst-2-english-v2, bert-base-uncased-finetuned-sst-2-english-v3, bert-base-uncased-finetuned-sst-2-english-v4, bert-base-uncased-finetuned-sst-2-english-v5, bert-base-uncased-finetuned-sst-2-english-v6, bert-base-uncased-finetuned-sst-2-english-v7, bert-base-uncased-finetuned-sst-2-english-v8, bert-base-uncased-finetuned-sst-2-english-v9, bert-base-uncased-finetuned-sst-2-english-v10
 
 # Global cache for embedding model
 _embedding_model_cache = None
@@ -1116,9 +1116,9 @@ def split_image_by_ocr_lines(img_array: np.ndarray, model, image_path: str = Non
 
 def detect_horizontal_sections(image_path: str, 
                                method: str = "whitespace",
-                               min_section_height: int = 200,
+                               min_section_height: int = 50,
                                whitespace_threshold: int = 50,
-                               section_height: int = 400,
+                               section_height: int = 150,
                                line_merge_threshold: int = 10) -> List[Tuple[int, int, int, int]]:
     """
     Detect horizontal sections in an image based on layout.
@@ -1859,7 +1859,7 @@ def parse_arguments():
                        help="Display all OCR results with bounding boxes on the image")
     parser.add_argument("--save-ocr", type=str, default=None,
                        help="Save OCR visualization to file")
-    parser.add_argument("--split-method", type=str, default="whitespace",
+    parser.add_argument("--split-method", type=str, default="fixed",
                        choices=["fixed", "ocr_lines"],
                        help="Method for horizontal splitting: 'fixed' (equal-height chunks), 'ocr_lines' (OCR-based line detection)")
     parser.add_argument("--section-height", type=int, default=DEFAULT_SECTION_HEIGHT,

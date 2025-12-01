@@ -34,3 +34,6 @@ python doctr_crop.py input/test.png "total amount" --show-ocr --save-ocr output/
 # Other crop scripts (if available)
 # python doctr_embedding_crop.py input/test.png "residential status"
 # python doctr_zoom_crop.py input/test.png "Customer Signature" --zoom-factor 3.0 --show
+
+
+python doctr_crop.py input/image5.png "" --show --split-method fixed 

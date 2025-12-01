@@ -1,15 +1,8 @@
-# Document Cropping Tool - Requirements
+# Document Cropping Tool (doctr_crop.py) - Requirements
 # Python 3.7+ is required
 
 # Core dependencies
 numpy>=1.21.0
 Pillow>=8.0.0
 matplotlib>=3.3.0
-
-# OCR library with PyTorch backend
-# This will automatically install PyTorch and related dependencies
 python-doctr[torch]>=0.7.0
-
-# Optional: Semantic similarity (for hybrid OCR + semantic scoring)
-# Uncomment to enable --use-semantic flag in doctr_crop.py
-sentence-transformers>=2.0.0

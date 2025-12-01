@@ -5,6 +5,7 @@ A powerful document cropping tool that uses [Mindee's doctr](https://github.com/
 ## Features
 
 - **OCR with Precise Coordinates**: Extracts text with character-level and word-level bounding box coordinates
+- **Semantic Similarity Scoring**: Optional hybrid scoring combining text matching and semantic similarity using sentence-transformers
 - **Intelligent Text Matching**: Multiple matching strategies (exact, contains) with phrase detection
 - **Multi-term Search**: Search for multiple comma-separated terms and automatically group nearby matches
 - **Smart Grouping**: Groups nearby matches together to form complete regions (useful for form fields, tables, etc.)
@@ -17,18 +18,17 @@ A powerful document cropping tool that uses [Mindee's doctr](https://github.com/
 
 ## Installation
 
-1. Clone the repository:
-```bash
-git clone <repository-url>
-cd crop-image
-```
-
-2. Install dependencies:
+1. Install dependencies:
 ```bash
 pip install -r requirements.txt
 ```
 
 The script will automatically install `python-doctr[torch]` if not already installed, but it's recommended to install from requirements.txt for consistency.
+
+2. (Optional) Install sentence-transformers for semantic similarity scoring:
+```bash
+pip install sentence-transformers
+```
 
 ## Usage
 
@@ -47,6 +47,29 @@ python doctr_crop.py input/test.png "invoice number" --output output/cropped.png
 ```bash
 python doctr_crop.py input/test.png "total amount" --show
 ```
+
+### Semantic Similarity Scoring
+
+Use semantic scoring for better matching when exact text isn't known:
+
+```bash
+python doctr_crop.py input/test.png "customer information" --use-semantic --show
+```
+
+**Adjust scoring weights:**
+```bash
+# Favor semantic similarity over exact text matching
+python doctr_crop.py input/test.png "billing address" \
+  --use-semantic \
+  --text-weight 0.3 \
+  --semantic-weight 0.7 \
+  --output output/address.png
+```
+
+This feature is particularly useful when:
+- Search terms don't exactly match the document text
+- Looking for conceptually similar content
+- Dealing with variations in wording or phrasing
 
 ### Multi-term Search
 
@@ -104,12 +127,14 @@ Cropped area: (915, 173, 1215, 304)
 | `--show` | | Display the results with matplotlib | False |
 | `--show-ocr` | | Display all OCR results with bounding boxes | False |
 | `--save-ocr` | | Save OCR visualization to file | None |
-| `--split-method` | | Section splitting method: `whitespace`, `lines`, `fixed`, or `ocr_lines` | `whitespace` |
+| `--split-method` | | Section splitting method: `fixed` or `ocr_lines` | `fixed` |
 | `--section-height` | | Height for fixed-height splitting (pixels) | 500 |
 | `--min-section-height` | | Minimum height for a valid section (pixels) | 200 |
-| `--whitespace-threshold` | | Threshold for whitespace detection (pixels) | 50 |
 | `--line-merge-threshold` | | Threshold for merging adjacent OCR lines (pixels) | 40 |
 | `--no-split` | | Disable horizontal splitting and use full-image OCR | False |
+| `--use-semantic` | | Enable semantic similarity scoring (requires sentence-transformers) | False |
+| `--text-weight` | | Weight for text matching score when using semantic scoring (0-1) | 0.5 |
+| `--semantic-weight` | | Weight for semantic similarity score when using semantic scoring (0-1) | 0.5 |
 
 ### Examples
 
@@ -151,6 +176,21 @@ python doctr_crop.py input/test.png "search term" \
 python doctr_crop.py input/test.png "signature" --no-split --show
 ```
 
+**Using semantic similarity:**
+```bash
+# Find conceptually similar content
+python doctr_crop.py input/test.png "customer details" \
+  --use-semantic \
+  --show
+
+# Prioritize semantic similarity
+python doctr_crop.py input/test.png "payment information" \
+  --use-semantic \
+  --text-weight 0.3 \
+  --semantic-weight 0.7 \
+  --output output/payment.png
+```
+
 **View OCR results:**
 ```bash
 python doctr_crop.py document.png --show-ocr --save-ocr ocr_visualization.png
@@ -167,9 +207,7 @@ python doctr_crop.py input/test.png "payment terms" --show --output output/terms
 
 For large documents, the tool can split the image into horizontal sections:
 
-- **Whitespace method**: Detects large horizontal gaps between content
-- **Lines method**: Detects separator lines using OpenCV
-- **Fixed method**: Splits into equal-height chunks
+- **Fixed method**: Splits into equal-height chunks (default)
 - **OCR lines method**: Uses OCR to detect text lines and create bands
 
 This improves OCR accuracy on large documents by processing smaller regions.
@@ -200,7 +238,36 @@ The matching algorithm uses a multi-tier approach:
    - Only used if no phrase matches found
    - Supports exact or contains matching
 
-### 4. Multi-term Search
+### 4. Semantic Similarity Scoring (Optional)
+
+When enabled with `--use-semantic`, the tool uses sentence-transformers to:
+
+1. Calculate semantic similarity between search prompt and detected text
+2. Combine text matching scores with semantic similarity scores
+3. Re-rank matches using hybrid scores
+
+**Hybrid scoring formula:**
+```
+hybrid_score = (text_weight × text_score) + (semantic_weight × semantic_score)
+```
+
+Both scores are in 0-100 range. Default weights are 0.5 each (equal balance).
+
+**Benefits:**
+- Finds matches even when exact wording differs
+- More robust to variations in phrasing
+- Better handles synonyms and related concepts
+
+**Example output:**
+```
+Top matches with hybrid scoring:
+  1. 'Customer Information Section'
+     Text: 42.0 | Semantic: 87.3 | Hybrid: 64.7
+  2. 'Client Details'
+     Text: 35.0 | Semantic: 82.1 | Hybrid: 58.6
+```
+
+### 5. Multi-term Search
 
 When multiple comma-separated terms are provided:
 
@@ -215,7 +282,7 @@ When multiple comma-separated terms are provided:
    - Average and maximum match scores
    - Number of matches in group
 
-### 5. Bounding Box Expansion
+### 6. Bounding Box Expansion
 
 For the best match, the tool intelligently expands the bounding box:
 
@@ -224,7 +291,7 @@ For the best match, the tool intelligently expands the bounding box:
 - Respects image boundaries
 - Uses configurable tolerance and distance parameters
 
-### 6. Cropping
+### 7. Cropping
 
 - Uses the expanded bounding box of the best match (or grouped matches)
 - Adds configurable padding around the region
@@ -292,6 +359,7 @@ Full text preview:
   - Matches per term
   - Top matches with relevance scores, match counts, and combined text
   - Selected match details
+- For semantic searches: Shows text score, semantic score, and hybrid score for top matches
 
 **Cropping Information:**
 ```
@@ -334,26 +402,35 @@ When using `--show` or `--show-ocr`:
 2. **Multi-term for forms**: Use comma-separated terms for form fields
    - Example: "first name, last name, date of birth"
 
-3. **Choose the right split method**:
-   - **`--split-method fixed`**: Best for structured forms with regular layout
+3. **Try semantic scoring for fuzzy matches**: When exact text isn't known
+   ```bash
+   --use-semantic --semantic-weight 0.7
+   ```
+
+4. **Choose the right split method**:
+   - **`--split-method fixed`**: Best for structured forms with regular layout (default)
    - **`--split-method ocr_lines`**: Best accuracy, uses OCR to detect text lines
-   - **`--split-method whitespace`**: Good for documents with clear section separators
    - **`--no-split`**: Use for small documents or single-section pages
 
-4. **Adjust grouping parameters**: For documents with:
+5. **Adjust grouping parameters**: For documents with:
    - Wide spacing: Increase `--group-horizontal-gap`
    - Tall forms: Increase `--group-vertical-gap`
    - Scattered fields: Increase `--group-distance`
 
-5. **Use exact mode for precise matches**: When you know the exact text format
+6. **Use exact mode for precise matches**: When you know the exact text format
    ```bash
    --match-mode exact
    ```
 
-6. **Visualize OCR first**: Use `--show-ocr` to understand how text is detected
+7. **Visualize OCR first**: Use `--show-ocr` to understand how text is detected
    ```bash
    python doctr_crop.py input/test.png --show-ocr
    ```
+
+8. **Adjust semantic weights**: For different matching priorities
+   - Exact text priority: `--text-weight 0.8 --semantic-weight 0.2`
+   - Semantic priority: `--text-weight 0.3 --semantic-weight 0.7`
+   - Balanced (default): `--text-weight 0.5 --semantic-weight 0.5`
 
 ## Limitations
 
@@ -361,6 +438,7 @@ When using `--show` or `--show-ocr`:
 - Very small text or poor contrast may not be detected accurately
 - Grouping parameters may need tuning for different document layouts
 - The script uses the best match (highest score) - you may need to adjust if multiple regions match
+- Semantic similarity requires `sentence-transformers` library (optional dependency)
 
 ## Code Architecture
 
@@ -382,6 +460,9 @@ The following helper functions reduce code duplication and improve testability:
 
 - **`extract_text_with_coordinates()`**: OCR processing with coordinate extraction
 - **`find_matching_areas()`**: Text matching with multiple strategies
+- **`find_matching_areas_with_semantic()`**: Enhanced matching with semantic similarity
+- **`calculate_semantic_similarity()`**: Computes semantic similarity between texts
+- **`calculate_hybrid_score()`**: Combines text and semantic scores
 - **`group_nearby_matches()`**: Spatial clustering of matches
 - **`detect_horizontal_sections()`**: Section splitting with multiple methods
 - **`expand_bbox_for_values()`**: Intelligent bbox expansion for labels and values
@@ -394,6 +475,7 @@ The following helper functions reduce code duplication and improve testability:
 - NumPy
 - Matplotlib
 - python-doctr[torch] (auto-installed if missing)
+- sentence-transformers (optional, for semantic similarity)
 
 ## Project Structure
 
@@ -402,7 +484,6 @@ crop-image/
 ├── doctr_crop.py          # Main script
 ├── requirements.txt       # Dependencies
 ├── input/                 # Sample/test images
-├── examples/              # Example scripts
 └── output/                # Generated output (gitignored)
 ```
 
@@ -410,24 +491,5 @@ crop-image/
 
 - **`doctr_crop.py`**: The main document cropping tool with full CLI support
 - **`input/`**: Contains sample and test images (test.png, test2.png, test3.png)
-- **`examples/`**: Example scripts demonstrating different document processing approaches
-  - `doctr_example.py` - Simple doctr usage example
-  - `a.py` - Deepdoctection example
-  - `doclayout_yolo_demo.py` - YOLO layout detection demo
-  - `archive/` - Old versions of scripts
 - **`output/`**: Generated output files (cropped images, OCR visualizations, etc.)
-
-## Additional Examples
-
-Example scripts demonstrating different document processing approaches are available in the `examples/` directory:
-
-- **`examples/doctr_example.py`** - Simple doctr OCR usage example
-- **`examples/a.py`** - Deepdoctection library example (requires `deepdoctection` package)
-- **`examples/doclayout_yolo_demo.py`** - YOLO-based layout detection demo (requires `doclayout-yolo` package)
-
-See `examples/README.md` for more details on running these examples.
-
-## License
-
-This script uses Mindee's doctr library. Please refer to their license for usage terms.
 
